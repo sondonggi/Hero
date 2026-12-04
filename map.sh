@@ -149,6 +149,18 @@ cmd_record() {
   command -v ros2 >/dev/null || die "ros2 를 찾을 수 없습니다."
   local out="$BAG_ROOT/${1:-map_$(date +%Y%m%d_%H%M%S)}"
   [[ -e "$out" ]] && die "이미 존재: $out"
+  # 운영 스택이 위치를 잡고 있었다면(1초마다 갱신) 그 자세를 출발 자세로 남긴다 → map_add.sh 가 사용
+  local start_pose="" age=999
+  [[ -f "$LAST_POSE" ]] && age=$(( $(date +%s) - $(stat -c %Y "$LAST_POSE") ))
+  # 시계가 초기화되면(1970년) 예전 파일이 미래 시각이 되어 age 가 음수가 된다
+  if (( age >= 0 && age <= 30 )); then
+    start_pose="$(cat "$LAST_POSE")"
+    log "출발 자세 저장(기존 맵 좌표): $(tail -1 "$LAST_POSE" | awk '{printf "x %.2f y %.2f", $1, $2}')"
+    echo "  녹화가 시작되면 로봇을 손으로 옮기지 말고 그 자리에서 바로 출발하세요."
+  else
+    warn "위치가 잡힌 운영 스택이 없어 출발 자세를 저장하지 않습니다 (기존 맵 원점 출발로 간주)."
+    echo "  다른 곳에서 출발한다면 나중에 ./map_add.sh build <bag> --start 노드이름"
+  fi
   stop_operation_stack
   start_motor
   trap 'stop_motor' EXIT
@@ -157,6 +169,7 @@ cmd_record() {
   bash "$SCRIPTS/record_map_bag.sh" "$out" || true
   stop_motor
   [[ -d "$out" ]] || die "bag 이 생성되지 않았습니다: $out"
+  [[ -n "$start_pose" ]] && echo "$start_pose" > "$out/start_pose.txt"
   log "녹화 완료: $out ($(du -sh "$out" | cut -f1))"
   echo "  다음: ./map.sh build"
 }

@@ -95,6 +95,11 @@ class FrontObstacleStop(Node):
         self.declare_parameter("manual_max_linear", 0.3)
         self.declare_parameter("manual_max_angular", 0.2)
         self.declare_parameter("manual_command_timeout_sec", 0.25)
+        # 출력(cmd_vel_safe) 선속도가 커질 때만 적용하는 가속 한계. 장애물·비상정지
+        # 해제나 재출발 순간 RPP 가 내던 속도로 튀어 나가지 않게 한다. 감속은 즉시.
+        # 시작값은 모터 불감대를 넘는 최소 속도라 0 에서 바로 올라간다.
+        self.declare_parameter("linear_accel_limit", 0.3)
+        self.declare_parameter("linear_start_vel", 0.15)
 
         self.stop_distance = float(self.get_parameter("stop_distance_m").value)
         self.clear_distance = float(self.get_parameter("clear_distance_m").value)
@@ -130,6 +135,10 @@ class FrontObstacleStop(Node):
         self.manual_max_linear = abs(float(self.get_parameter("manual_max_linear").value))
         self.manual_max_angular = abs(float(self.get_parameter("manual_max_angular").value))
         self.manual_timeout = float(self.get_parameter("manual_command_timeout_sec").value)
+        self.linear_accel_limit = abs(float(self.get_parameter("linear_accel_limit").value))
+        self.linear_start_vel = abs(float(self.get_parameter("linear_start_vel").value))
+        self._last_out_linear = 0.0
+        self._last_out_time = time.time()
         self.zone_mode = "normal"
         self._apply_distance_hysteresis()
 
@@ -220,6 +229,28 @@ class FrontObstacleStop(Node):
         self.blocked_pub.publish(state_msg)
         self._last_state_publish = time.time()
 
+    def _publish_cmd(self, msg: Twist) -> None:
+        now = time.time()
+        dt = min(max(now - self._last_out_time, 0.0), 0.1)
+        self._last_out_time = now
+        v = msg.linear.x
+        last = self._last_out_linear
+        if self.linear_accel_limit > 0.0 and abs(v) > 1e-6:
+            base = abs(last) if v * last > 0.0 else 0.0
+            allowed = max(
+                base + self.linear_accel_limit * dt,
+                min(abs(v), self.linear_start_vel),
+            )
+            if abs(v) > allowed:
+                # 선속도와 각속도를 같은 비율로 줄여 RPP 가 의도한 곡률을 유지한다.
+                scale = allowed / abs(v)
+                limited = Twist()
+                limited.linear.x = v * scale
+                limited.angular.z = msg.angular.z * scale
+                msg = limited
+        self._last_out_linear = msg.linear.x
+        self.cmd_pub.publish(msg)
+
     def _estopped(self) -> bool:
         return self.estop_engaged or self.hmi_estop
 
@@ -260,7 +291,7 @@ class FrontObstacleStop(Node):
         self.estop_engaged = engaged
         if engaged:
             # 지령을 기다리지 않고 즉시 0 을 내보낸다.
-            self.cmd_pub.publish(Twist())
+            self._publish_cmd(Twist())
             self.get_logger().warn("EMERGENCY STOP: cmd_vel gate closed")
         else:
             self.get_logger().info("emergency stop released: cmd_vel gate open")
@@ -271,7 +302,7 @@ class FrontObstacleStop(Node):
             return
         self.hmi_estop = engaged
         if engaged:
-            self.cmd_pub.publish(Twist())
+            self._publish_cmd(Twist())
             self.get_logger().warn("HMI EMERGENCY STOP: cmd_vel gate closed")
         else:
             self.get_logger().info("HMI emergency stop released: cmd_vel gate open")
@@ -286,7 +317,7 @@ class FrontObstacleStop(Node):
         self.last_manual_time = 0.0
         self.last_cmd = Twist()
         self.last_cmd_time = 0.0
-        self.cmd_pub.publish(Twist())
+        self._publish_cmd(Twist())
         self.get_logger().warn(
             "drive mode MANUAL: /cmd_vel ignored, /cmd_vel_manual "
             f"(<= {self.manual_max_linear:.2f} m/s, {self.manual_max_angular:.2f} rad/s)"
@@ -300,7 +331,7 @@ class FrontObstacleStop(Node):
                 return
             self.last_manual_cmd = msg
             self.last_manual_time = time.time()
-            self.cmd_pub.publish(self._manual_cmd(msg))
+            self._publish_cmd(self._manual_cmd(msg))
         except Exception as exc:
             self._log_callback_error("cmd_vel_manual", exc)
 
@@ -310,7 +341,7 @@ class FrontObstacleStop(Node):
             return
         self.localization_hold = held
         if held:
-            self.cmd_pub.publish(Twist())
+            self._publish_cmd(Twist())
             self.get_logger().warn("localization hold: cmd_vel gate closed")
         else:
             self.get_logger().info("localization hold released: cmd_vel gate open")
@@ -402,7 +433,7 @@ class FrontObstacleStop(Node):
                 return
             self.last_cmd = msg
             self.last_cmd_time = time.time()
-            self.cmd_pub.publish(self._filtered_cmd(msg))
+            self._publish_cmd(self._filtered_cmd(msg))
         except Exception as exc: 
             self._log_callback_error("cmd_vel", exc)
 
@@ -549,24 +580,24 @@ class FrontObstacleStop(Node):
             if time.time() - self._last_state_publish >= 1.0:
                 self._publish_blocked_state()
             if self._estopped():
-                self.cmd_pub.publish(Twist())
+                self._publish_cmd(Twist())
                 return
 
             if self.manual_mode:
                 if time.time() - self.last_manual_time > self.manual_timeout:
-                    self.cmd_pub.publish(Twist())
+                    self._publish_cmd(Twist())
                 return
 
             if self.localization_hold:
-                self.cmd_pub.publish(Twist())
+                self._publish_cmd(Twist())
                 return
 
             if time.time() - self.last_cmd_time > self.command_timeout:
-                self.cmd_pub.publish(Twist())
+                self._publish_cmd(Twist())
                 return
 
             if self.blocked:
-                self.cmd_pub.publish(self._filtered_cmd(self.last_cmd))
+                self._publish_cmd(self._filtered_cmd(self.last_cmd))
         except Exception as exc:
             self._log_callback_error("timer", exc)
 
@@ -579,7 +610,7 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        node.cmd_pub.publish(Twist())
+        node._publish_cmd(Twist())
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -14,11 +14,16 @@ status_light_node
 
 미션 중의 에러 조건은 주행 실패 / 비상정지(HMI, 물리) / 전방 장애물 차단이다.
 
+시퀀스의 중간 경유지에 도착해 작업 완료를 기다리는 동안은 멈춰 있어도 미션이
+끝나지 않았으므로 운행중(녹색)을 유지한다. 서 있으므로 전방 장애물로는 적색이
+되지 않는다. 마지막 스텝 도착 후 대기는 지금처럼 청색이다.
+
 구독:
   /navigation_state         (std_msgs/String) idle|navigating|arrived|failed|canceled|estoped
   /emergency_stop           (std_msgs/Bool)   HMI 비상정지 (latched)
   /io/estop_engaged         (std_msgs/Bool)   물리 비상정지 버튼 (latched)
   /front_obstacle_blocked   (std_msgs/Bool)   전방 장애물 차단
+  /call_queue               (std_msgs/String) 호출 관리자 상태 JSON (서빙 중 스텝 위치)
 
 발행:
   /io/status_light          (std_msgs/String) 현재 적용 중인 램프 상태 (latched)
@@ -26,6 +31,8 @@ status_light_node
 출력 워드는 GT-225F 가 유일한 출력 모듈일 때 0x0800 이다. 슬롯 구성이 다르면
 연결 시 로그에 찍히는 GT 번호 목록을 보고 out_word 파라미터를 맞춘다.
 """
+
+import json
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -48,6 +55,7 @@ from amr_io.crevis_client import (
 NAV_STATE_NAVIGATING = "navigating"
 NAV_STATE_FAILED = "failed"
 NAV_STATE_ESTOPPED = "estoped"
+CALL_STATE_SERVING = "serving"
 
 # 그 자체로 에러인 주행 상태. mission_states 에 포함시켰을 때만 적색이 된다.
 NAV_ERROR_STATES = (NAV_STATE_FAILED, NAV_STATE_ESTOPPED)
@@ -104,6 +112,7 @@ class StatusLightNode(Node):
         self.io_estop_engaged = False
         self.obstacle_blocked = False
         self._mission_active = False
+        self._waypoint_hold = False
 
         self.lamp_state = STATE_IDLE
         self._last_written_mask = None
@@ -129,6 +138,7 @@ class StatusLightNode(Node):
         self.create_subscription(
             Bool, "front_obstacle_blocked", self._on_obstacle_blocked, 10
         )
+        self.create_subscription(String, "call_queue", self._on_call_queue, 10)
 
         self.create_timer(self.update_period, self._on_timer)
         self.get_logger().info(
@@ -165,6 +175,20 @@ class StatusLightNode(Node):
     def _on_obstacle_blocked(self, msg):
         self.obstacle_blocked = bool(msg.data)
 
+    def _on_call_queue(self, msg):
+        try:
+            data = json.loads(msg.data) if msg.data else {}
+        except ValueError:
+            data = {}
+        step = data.get("step") if isinstance(data, dict) else None
+        hold = False
+        if data.get("state") == CALL_STATE_SERVING and isinstance(step, dict):
+            try:
+                hold = int(step.get("index", -1)) + 1 < int(step.get("total", 0))
+            except (TypeError, ValueError):
+                hold = False
+        self._waypoint_hold = hold
+
     # ------------------------------------------------------------------
     # 상태 판정
     # ------------------------------------------------------------------
@@ -173,6 +197,8 @@ class StatusLightNode(Node):
         # _resolve_mask()가 부저를 제외하고 적색만 출력한다.
         if self.io_estop_engaged or self.estop_active:
             return STATE_ERROR
+        if self._waypoint_hold and self.nav_state not in NAV_ERROR_STATES:
+            return STATE_RUN
         if not self._mission_active:
             return STATE_IDLE
         if self.nav_state in NAV_ERROR_STATES:
@@ -186,6 +212,7 @@ class StatusLightNode(Node):
         idle_estop = (
             state == STATE_ERROR
             and not self._mission_active
+            and not self._waypoint_hold
             and (self.io_estop_engaged or self.estop_active)
         )
         if idle_estop:

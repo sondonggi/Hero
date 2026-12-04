@@ -68,6 +68,10 @@ def to_mat(p, q):
     return T
 
 
+def yaw_of(T):
+    return float(np.degrees(np.arctan2(T[1, 0], T[0, 0])))
+
+
 def icp_p2plane(src, tree, map_pts, map_n, T0, schedule=(1.0, 0.6, 0.4, 0.25, 0.15),
                 iters=4, prior=50.0):
     """src(라이다 좌표) -> 맵. prior: 초기값 쪽으로 당기는 감쇠(복도 축 퇴화 대비)."""
@@ -134,6 +138,12 @@ def main():
     ap.add_argument('--min-overlap', type=float, default=0.5)
     ap.add_argument('--min-inlier', type=float, default=0.25, help='10 cm 이내 점 비율 하한')
     ap.add_argument('--max-rmse', type=float, default=0.13)
+    ap.add_argument('--max-corr-yaw', type=float, default=5.0,
+                    help='보정 회전 절대 상한(도). 같은 출발점에서 만든 두 맵은 방향이 거의 같다')
+    ap.add_argument('--yaw-tol', type=float, default=1.5, help='이전 채택 보정 대비 회전 허용(도)')
+    ap.add_argument('--yaw-rate', type=float, default=0.05, help='이동 1 m 당 추가 회전 허용(도)')
+    ap.add_argument('--pos-tol', type=float, default=0.5, help='이전 채택 보정 대비 위치 허용(m)')
+    ap.add_argument('--pos-rate', type=float, default=0.03, help='이동 1 m 당 추가 위치 허용(m)')
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -167,10 +177,15 @@ def main():
         'offsets': [0, 4, 8, 12, 16, 17, 18], 'itemsize': 26})
 
     C = np.eye(4)  # 현재 보정: T_ref = C @ T_glim
+    # 보정은 이동 거리에 따라 천천히만 변해야 한다. 한 번씩은 작은 변화라도 쌓이면
+    # 수십 도 틀어지므로 직전뿐 아니라 5/20/50 m 전에 채택한 보정과도 비교한다.
+    travel = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pos[:, :2], axis=0), axis=1))])
+    accepted = []  # (이동거리, C)
+    acc_s = []
+    n_drift_reject = 0
     rows = []
     scans_t = []
     scans_pts = []
-    pending = []
     stack = []
     idx = 0
     rng = np.random.default_rng(0)
@@ -213,32 +228,26 @@ def main():
             rows.append([tk, *Tg[:3, 3], 0, 0, 0, 0, 0, 0, 0, 9.9, 0, 0])
             continue
         Cn = T @ Tg_inv
-        dC = Cn @ np.linalg.inv(C)
-        # 보정의 변화는 로봇 위치 기준으로 본다
-        moved = (Cn @ Tg)[:3, 3] - (C @ Tg)[:3, 3]
-        jump = float(np.linalg.norm(moved[:2]))
-        jump_yaw = float(np.degrees(abs(Rot.from_matrix(dC[:3, :3]).as_euler('zyx')[0])))
         quality = (info['overlap'] > args.min_overlap and info['inlier10'] > args.min_inlier
                    and info['rmse'] < args.max_rmse)
-        good = quality and jump < 0.25 and jump_yaw < 2.0
-        if quality and not good:
-            # 새 구역을 돌고 나오면 쌓인 오차만큼 보정이 한 번에 바뀐다.
-            # 연속 4번이 서로 일관되면 그 값을 받아들인다.
-            pending.append((Cn, Tg))
-            if len(pending) >= 4:
-                ref_C = pending[-1][0]
-                cons = all(
-                    np.linalg.norm(((ref_C @ Tp)[:3, 3] - (Cp @ Tp)[:3, 3])[:2]) < 0.10
-                    for Cp, Tp in pending[-4:])
-                if cons:
-                    good = True
-                    pending = []
-        elif good:
-            pending = []
-        else:
-            pending = []
+        good = quality and abs(yaw_of(Cn)) < args.max_corr_yaw
+        if good and accepted:
+            s = float(np.interp(tk, times, travel))
+            for back in (0.0, 5.0, 20.0, 50.0):
+                j = max(0, int(np.searchsorted(acc_s, s - back, 'right')) - 1)
+                s_ref, C_ref = accepted[j] if back > 0 else accepted[-1]
+                ds = s - s_ref
+                d_pos = float(np.linalg.norm(((Cn @ Tg)[:3, 3] - (C_ref @ Tg)[:3, 3])[:2]))
+                d_yaw = abs(yaw_of(Cn) - yaw_of(C_ref))
+                if d_pos > args.pos_tol + args.pos_rate * ds or \
+                        d_yaw > args.yaw_tol + args.yaw_rate * ds:
+                    good = False
+                    n_drift_reject += 1
+                    break
         if good:
             C = Cn
+            accepted.append((float(np.interp(tk, times, travel)), Cn))
+            acc_s.append(accepted[-1][0])
         rv = Rot.from_matrix(Cn[:3, :3]).as_rotvec()
         rows.append([tk, *Tg[:3, 3], *Cn[:3, 3], *rv, 1 if good else 0,
                      info['rmse'], info['overlap'], info['inlier10']])
@@ -255,7 +264,7 @@ def main():
     np.savetxt(os.path.join(args.out_dir, 'align_keyframes.txt'), R, fmt='%.6f',
                header='t gx gy gz cx cy cz rx ry rz good rmse overlap inlier10')
     good = R[:, 10] > 0.5
-    print(f'정합 {len(R)}개 중 채택 {good.sum()}개')
+    print(f'정합 {len(R)}개 중 채택 {good.sum()}개 (보정 급변/누적 틀어짐으로 거부 {n_drift_reject}개)')
 
     # 채택한 보정값의 이상치 제거: 로봇 위치에서 본 보정량이 이웃 중앙값과 크게 다르면 버린다
     G = R[good]

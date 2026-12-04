@@ -6,8 +6,9 @@ call_manager_node
 호출벨 이벤트(/bell_event)를 FIFO 큐로 관리하며, 한 번에 한 곳씩 navi.py 에
 목적지(/goal_node)를 디스패치한다. 시퀀스 중간 스텝은 도착 후 HMI "완료"
 버튼(/call_complete)을 받아야 다음 스텝으로 간다. 시퀀스 마지막 스텝은 도착과
-동시에 완료로 처리하고, 대기 큐의 다음 미션을 시작한다. 큐가 비면 그 자리에서
-대기한다.
+동시에 완료로 처리하고, 자동 출발 모드면 대기 큐의 다음 미션을 시작한다. 직접
+선택 모드면 그 자리에서 HMI 미션 탭의 출발 선택(/call_dispatch)을 기다린다. 큐가
+비면 그 자리에서 대기한다.
 자동 home 복귀는 하지 않는다. 복귀가 필요하면 시퀀스 끝에 T1/T2 등을 넣는다.
 
 구독:
@@ -15,6 +16,9 @@ call_manager_node
   /navigation_state  (std_msgs/String)  idle|navigating|arrived|failed|canceled|estoped
   /call_complete     (std_msgs/String)  HMI 완료 버튼 (빈 문자열=현재 서빙 완료)
   /call_cancel       (std_msgs/String)  대기 호출 취소 (스테이션 이름, "all"=전체)
+  /call_dispatch     (std_msgs/String)  대기 미션 출발 (스테이션 이름, 빈 문자열=맨 앞)
+  /call_auto_dispatch (std_msgs/Bool)   True=미션 끝나면 다음 미션 자동 출발,
+                                        False=대기 미션은 HMI 에서 골라 출발
 
 발행:
   /goal_node         (std_msgs/String)  navi.py 로 목적지 이름
@@ -29,7 +33,7 @@ import os
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Empty, String
+from std_msgs.msg import Bool, Empty, String
 
 try:
     from ament_index_python.packages import get_package_share_directory
@@ -42,6 +46,16 @@ ST_SERVING = "serving"
 ST_RETURNING = "returning"
 
 SLOW_GOAL_PREFIX = "slow@"
+# navi.py 는 로봇 작업 중이거나 취소 직후에 받은 goal 을 상태 발행 없이 버린다.
+# 이 시간 안에 응답이 없으면 같은 goal 을 다시 보낸다.
+GOAL_ACK_TIMEOUT_SEC = 5.0
+
+
+def _dispatch_settings_path() -> str:
+    env = os.environ.get("HERO_CALL_DISPATCH")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".hero", "call_dispatch.json")
 
 
 class CallManagerNode(Node):
@@ -56,10 +70,15 @@ class CallManagerNode(Node):
         self.declare_parameter("nav_retry_count", 2)
         self.declare_parameter("slow_mode", False)
         self.declare_parameter("start_at_home", True)
+        self.declare_parameter("auto_dispatch", True)
 
         self.serve_timeout = float(self.get_parameter("serve_timeout_sec").value)
         self.nav_retry_count = int(self.get_parameter("nav_retry_count").value)
         self.slow_mode = bool(self.get_parameter("slow_mode").value)
+        # HMI 에서 바꾼 출발 방식은 호기별 파일에 남겨 재시작 후에도 유지한다.
+        self.auto_dispatch = self._load_auto_dispatch(
+            bool(self.get_parameter("auto_dispatch").value)
+        )
 
         self.queue = []                 # 대기 스테이션(FIFO, 중복 없음)
         self.state = ST_IDLE
@@ -70,6 +89,8 @@ class CallManagerNode(Node):
         self._hold_after_fail = False   # 주행 실패 후 리셋 전 다음 미션 금지
         self._last_nav = ST_IDLE
         self._external_move = False     # HMI가 /goal_node 로 보낸 수동 이동
+        self._last_sent_goal = ("", -1e9)  # 자기 goal 메아리 구분용 (이름, 시각)
+        self._goal_acked = True         # 보낸 goal 에 navi 가 상태로 응답했는지
 
         # 호출벨(스테이션)별 시퀀스: {"1": ["1-1","1-2","1"], ...}
         # HMI 시퀀스 탭이 local_graph.json 의 "sequences" 키로 저장한다. 호출벨을
@@ -93,10 +114,13 @@ class CallManagerNode(Node):
         self.create_subscription(String, "call_complete", self._on_call_complete, 10)
         self.create_subscription(String, "call_cancel", self._on_call_cancel, 10)
         self.create_subscription(String, "goal_node", self._on_goal_node, 10)
+        self.create_subscription(String, "call_dispatch", self._on_call_dispatch, 10)
+        self.create_subscription(Bool, "call_auto_dispatch", self._on_auto_dispatch, 10)
 
         self.create_timer(0.5, self._housekeeping)
 
-        self.get_logger().info("call_manager 시작 (FIFO 큐).")
+        mode = "자동 출발" if self.auto_dispatch else "직접 선택 출발"
+        self.get_logger().info(f"call_manager 시작 (FIFO 큐, 다음 미션: {mode}).")
         self._publish_queue()
 
     # ------------------------------------------------------------------
@@ -124,13 +148,12 @@ class CallManagerNode(Node):
         else:
             self.get_logger().warn(f"알 수 없는 action: '{action}'")
 
-        self._try_dispatch()
+        self._try_dispatch("bell" if action == "call" else "complete")
 
     def _on_call_complete(self, msg: String):
         station = (msg.data or "").strip()
         if self.state == ST_SERVING and (station == "" or station == self.current):
             self._complete_current("HMI 완료")
-            self._try_dispatch()
         else:
             self.get_logger().info(f"call_complete 무시 (state={self.state}, current={self.current})")
 
@@ -148,7 +171,8 @@ class CallManagerNode(Node):
             self._external_move = False
             self.get_logger().info("전체 호출 취소")
         elif station:
-            if self.current == station and self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING):
+            active = self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING)
+            if active and station in (self.current, self._mission):
                 self._cancel_current()
             else:
                 self._remove_from_queue(station)
@@ -164,13 +188,47 @@ class CallManagerNode(Node):
             return
         if self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING) and name == self.current:
             return
+        sent_name, sent_at = self._last_sent_goal
+        if name == sent_name and self._now() - sent_at < 2.0:
+            return                              # 우리가 보낸 goal 이 취소 뒤 늦게 되돌아옴
         # HMI 수동 목적지. 미션으로 넣지 않고, 도착할 때까지 큐를 끼워 넣지 않는다.
         self._external_move = True
         self.get_logger().info(f"수동 이동 감지 -> '{name}'")
 
+    def _on_call_dispatch(self, msg: String):
+        station = (msg.data or "").strip()
+        if not self._can_dispatch():
+            self.get_logger().warn(
+                f"출발 요청 무시 '{station or '(맨 앞)'}' "
+                f"(state={self.state}, nav={self._last_nav}, 대기열={self.queue})"
+            )
+            return
+        if station and station not in self.queue:
+            self.get_logger().warn(f"출발 요청 무시: '{station}' 은 대기열에 없음")
+            return
+        station = station or self.queue[0]
+        self.queue.remove(station)
+        self.get_logger().info(f"HMI 출발 선택 -> 미션 '{station}'")
+        self._start_mission(station)
+
+    def _on_auto_dispatch(self, msg: Bool):
+        enabled = bool(msg.data)
+        if enabled == self.auto_dispatch:
+            return
+        self.auto_dispatch = enabled
+        self._save_auto_dispatch()
+        self.get_logger().info(
+            f"다음 미션 출발 방식: {'자동 출발' if enabled else '직접 선택 출발'}"
+        )
+        self._publish_queue()
+        if enabled:
+            self._try_dispatch("complete")
+
     def _on_nav_state(self, msg: String):
         nav = (msg.data or "").strip()
         self._last_nav = nav or ST_IDLE
+        if nav in ("navigating", "arrived", "failed", "canceled", "estoped"):
+            self._goal_acked = True
         # 우리가 디스패치한 목적지에 대한 종료 상태에만 반응
         if nav == "arrived":
             self._external_move = False
@@ -237,7 +295,7 @@ class CallManagerNode(Node):
             if self._hold_after_fail:
                 self._hold_after_fail = False
             return
-        self._try_dispatch()
+        self._try_dispatch("resume")
 
     # ------------------------------------------------------------------
     # 시퀀스 로드
@@ -337,19 +395,31 @@ class CallManagerNode(Node):
             self.queue.remove(station)
             self._publish_queue()
 
-    def _try_dispatch(self):
+    def _can_dispatch(self) -> bool:
         if self._paused or self._hold_after_fail:
-            return                              # 비상정지/실패 보류 중
+            return False                        # 비상정지/실패 보류 중
         if self._last_nav in ("failed", "estoped"):
-            return                              # 실패·비상정지 표시 중에는 출발하지 않음
+            return False                        # 실패·비상정지 표시 중에는 출발하지 않음
         if self._external_move or self._last_nav == ST_NAVIGATING:
-            return                              # HMI 수동 이동 중이면 끼워 넣지 않음
+            return False                        # HMI 수동 이동 중이면 끼워 넣지 않음
         # 진행/서빙/복귀 중이면 새로 디스패치하지 않는다.
         if self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING):
+            return False
+        return bool(self.queue)
+
+    def _try_dispatch(self, reason: str):
+        """reason: bell=새 호출, complete=미션 종료·운영자 조작, resume=비상정지 해제."""
+        if not self._can_dispatch():
             return
-        if self.queue:
-            station = self.queue.pop(0)
-            self._start_mission(station)        # 시퀀스대로 실행
+        if not self.auto_dispatch:
+            # 직접 선택 모드: 비상정지로 멈춘 미션 재개와, 대기 중인 다른 미션 없이
+            # 들어온 첫 호출만 바로 출발한다. 나머지는 HMI 출발 선택을 기다린다.
+            if reason == "complete":
+                return
+            if reason == "bell" and len(self.queue) > 1:
+                return
+        station = self.queue.pop(0)
+        self._start_mission(station)            # 시퀀스대로 실행
 
     def _send_goal(self, station: str):
         self.current = station
@@ -357,6 +427,8 @@ class CallManagerNode(Node):
         self._external_move = False
         msg = String()
         msg.data = f"{SLOW_GOAL_PREFIX}{station}" if self.slow_mode else station
+        self._last_sent_goal = (station, self._now())
+        self._goal_acked = False
         self.goal_pub.publish(msg)
         self.get_logger().info(f"호출 처리 -> '{station}' 전송  대기열={self.queue}")
         self._publish_queue()
@@ -395,7 +467,7 @@ class CallManagerNode(Node):
         if finished is not None:
             self.get_logger().info(f"미션 완료 '{finished}' — 시퀀스 종료")
         self._publish_queue()
-        self._try_dispatch()
+        self._try_dispatch("complete")
 
     def _cancel_current(self):
         self.nav_cancel_pub.publish(Empty())
@@ -411,7 +483,13 @@ class CallManagerNode(Node):
                 and self._now() - self._serve_started >= self.serve_timeout):
             self.get_logger().info(f"서빙 timeout({self.serve_timeout:.0f}s) — 자동 완료")
             self._complete_current("timeout")
-            self._try_dispatch()
+        if (self.state in (ST_NAVIGATING, ST_RETURNING) and not self._goal_acked
+                and self._now() - self._last_sent_goal[1] >= GOAL_ACK_TIMEOUT_SEC):
+            self.get_logger().warn(
+                f"'{self.current}' 이동 명령에 navi 응답 없음 "
+                f"({GOAL_ACK_TIMEOUT_SEC:.0f}s) — 다시 전송"
+            )
+            self._send_goal(self.current)
         # 늦게 접속한 구독자(HMI)도 현재 상태를 받도록 주기적 재발행
         self._publish_queue()
 
@@ -432,8 +510,29 @@ class CallManagerNode(Node):
             "queue": list(self.queue),
             "mission": self._mission,
             "step": step_info,
+            "auto_dispatch": self.auto_dispatch,
+            "can_dispatch": self._can_dispatch(),
         }, ensure_ascii=False)
         self.queue_pub.publish(msg)
+
+    def _load_auto_dispatch(self, default: bool) -> bool:
+        try:
+            with open(_dispatch_settings_path(), "r", encoding="utf-8") as f:
+                return bool(json.load(f).get("auto_dispatch", default))
+        except FileNotFoundError:
+            return default
+        except Exception as e:
+            self.get_logger().warn(f"출발 방식 설정 로드 실패: {e}")
+            return default
+
+    def _save_auto_dispatch(self):
+        path = _dispatch_settings_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"auto_dispatch": self.auto_dispatch}, f)
+        except OSError as e:
+            self.get_logger().warn(f"출발 방식 설정 저장 실패: {e}")
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9

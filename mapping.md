@@ -1,5 +1,7 @@
 # 신규 사이트 매핑
 
+./map_add.sh build ~/map_bags/<새 bag> --start M3-A9-13
+
 ## 전체 순서
 
 ```text

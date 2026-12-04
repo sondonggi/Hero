@@ -61,6 +61,18 @@ open(p, 'w').write(s)
 PY
 echo "    확장모듈 비활성화(scan_context 세그폴트 회피, implicit loop closure 사용)"
 
+# Livox 점별 시각은 FLOAT64 절대 나노초. GLIM 자동 판별은 값이 1e16 보다 클 때만 나노초로 보므로,
+# 시계가 1970년으로 초기화된 채 녹화한 bag(값 ~1e11)은 초로 읽혀 'waiting for IMU data' 에 멈춘다.
+python3 - "$MAP_CFG/config_sensors.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d['sensors'].update({'autoconf_perpoint_times': False, 'perpoint_relative_time': False,
+                     'perpoint_time_scale': 1e-9})
+json.dump(d, open(p, 'w'), indent=2, ensure_ascii=False)
+PY
+echo "    점별 시각: Livox 절대 나노초로 고정"
+
 echo "==> [2/5] GLIM 오프라인 처리 (프레임 무손실)"
 echo "    bag=$BAG  config=$MAP_CFG  dump=$DUMP"
 mkdir -p "$DUMP"

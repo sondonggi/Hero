@@ -89,7 +89,9 @@ def pcd_to_occupancy_grid(pcd_path, output_dir, resolution=0.05,
         print("ERROR: No points in the specified z range.")
         sys.exit(1)
 
-    x_min, y_min = filtered[:, 0].min() - margin, filtered[:, 1].min() - margin
+    # 원점을 해상도 배수에 맞춰, 맵 범위가 바뀌어도 같은 벽이 같은 칸에 찍히게 한다
+    x_min = np.floor((filtered[:, 0].min() - margin) / resolution) * resolution
+    y_min = np.floor((filtered[:, 1].min() - margin) / resolution) * resolution
     x_max, y_max = filtered[:, 0].max() + margin, filtered[:, 1].max() + margin
 
     width = int(np.ceil((x_max - x_min) / resolution))
