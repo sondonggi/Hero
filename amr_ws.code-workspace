@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../robot_ws"
+		},
+		{
+			"path": "../glim_dump"
+		}
+	],
+	"settings": {}
+}

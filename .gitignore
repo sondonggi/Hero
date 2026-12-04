@@ -1,0 +1,40 @@
+# ROS/colcon 생성 파일
+/build/
+/install/
+/log/
+.tmp_roslog/
+.ros_cli_logs/
+
+# GitHub 100MB 제한을 넘는 중복 Fast-LIO 백업 지도
+**/scans_fastlio_backup.pcd
+
+# Python 임시 파일
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 편집기 설정
+.vscode/
+.cursor/
+*.swp
+
+# 운영체제 임시 파일
+.DS_Store
+
+# 에이전트/도구 로컬 설정
+.claude/
+
+# 사용하지 않는 백업 (지도 pcd 백업 등 1.8GB)
+/src/_unused/
+
+# 외부 저장소 (koide3/glim 계열, 각자 .git 보유). 로컬 수정분은 docs/patches/ 에 보관
+/src/glim/
+/src/glim_ros2/
+/src/glim_ext/
+
+# 대용량 문서/로그
+/src/FAST_LIO/doc/
+/src/FAST_LIO/Log/
+
+# 실제 모델(amr_robot_inwheel.xacro)에서 쓰지 않는 87MB 메시
+/src/hero/meshes/rplidar-a2.stl

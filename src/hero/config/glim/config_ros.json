@@ -1,0 +1,26 @@
+{
+  "//": "GLIM ROS2 입력/확장 설정 (HERO / Livox MID-360). 나머지 GLIM 기본 설정(config_odometry 등)은",
+  "//2": "setup_glim_config.sh가 GLIM 설치본에서 복사해 ~/glim_config 에 합쳐줍니다.",
+  "glim_ros": {
+    "//imu_topic": "MID-360 내장 IMU. FAST-LIO와 동일 토픽.",
+    "imu_topic": "/livox/imu",
+    "//points_topic": "GLIM은 sensor_msgs/PointCloud2 를 받습니다. mapping_glim.launch.py 는",
+    "//points_topic2": "Livox 드라이버를 xfer_format=0(PointCloud2)으로 띄웁니다. (FAST-LIO용 CustomMsg와 다름)",
+    "points_topic": "/livox/lidar",
+    "//image_topic": "카메라 미사용. glim_ros 는 빈 문자열이면 InvalidTopicName 예외 → 미사용 더미 토픽명 사용.",
+    "image_topic": "/glim/unused_image",
+
+    "//keep_raw_points": "true면 원본 포인트를 유지해 맵 덤프가 조밀해집니다(PCD 추출 품질↑).",
+    "keep_raw_points": true,
+    "publish_imu2lidar": true,
+    "tf_time_offset": 1e-6,
+
+    "//extension_modules": "자동 루프 클로저. glim_ext 빌드 후 활성화됩니다.",
+    "//extension_modules_note": "glim_ext 미설치 시 이 배열을 비우고([]) 오프라인 뷰어로 수동 루프 보정하세요.",
+    "//extension_modules2": "librviz_viewer.so: 헤드리스 RViz2 모니터링용 토픽/TF 발행(GUI 불필요).",
+    "extension_modules": [
+      "librviz_viewer.so",
+      "libscan_context_loop_detector.so"
+    ]
+  }
+}

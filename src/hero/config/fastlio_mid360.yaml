@@ -1,0 +1,62 @@
+/**:
+    ros__parameters:
+        feature_extract_enable: false
+        # Keep FAST-LIO conservative on this Jetson; higher iteration counts
+        # previously saturated CPU and made the Livox stream miss scans.
+        point_filter_num: 3
+        max_iteration: 3
+        filter_size_surf: 0.5
+        filter_size_map: 0.5
+        cube_side_length: 500.0
+        runtime_pos_log_enable: false
+
+        common:
+            lid_topic: "/livox/lidar"
+            imu_topic: "/livox/imu"
+            time_sync_en: false
+            time_offset_lidar_to_imu: 0.0
+
+        preprocess:
+            lidar_type: 1
+            scan_line: 10
+            blind: 0.1
+            timestamp_unit: 3
+            scan_rate: 10
+
+        mapping:
+            # 2026-04-22: IMU cov values reverted to their original smaller
+            #   setting after an A/B test showed that raising them to the
+            #   upstream `mid360.yaml` defaults (0.1/0.1/1e-4/1e-4) made
+            #   things measurably WORSE:
+            #     yaw residual std   13.9 deg -> 17.98 deg
+            #     max |residual|     54 deg   -> 124 deg
+            #     yaw-accel std      (unknown)-> 221225 deg/s^2
+            #     stationary x-std   <2 mm    -> 112 mm in the last segment
+            #   Livox's internal MID-360 IMU is high-grade; over-raising its
+            #   covariance made FAST-LIO trust LiDAR too much and any scan
+            #   degeneracy during rotation bled straight into the pose.
+            acc_cov: 0.01
+            gyr_cov: 0.01
+            b_acc_cov: 0.00001
+            b_gyr_cov: 0.00001
+            fov_degree: 360.0
+            det_range: 5.0
+            extrinsic_est_en: false
+            # Calibrated 2026-04-23 via extrinsic_est_en (bag extcal_1358, 26 samples, last-5 converged)
+            # euler(deg): roll=+0.520, pitch=+3.219, yaw=-0.081
+            extrinsic_T: [ -0.00687, -0.01004, 0.04437 ]
+            extrinsic_R: [  0.998421,  0.001927,  0.056141,
+                           -0.001415,  0.999957, -0.009162,
+                           -0.056156,  0.009068,  0.998381 ]
+
+        publish:
+            path_en: false
+            effect_map_en: false
+            map_en: false
+            scan_publish_en: true
+            dense_publish_en: true
+            scan_bodyframe_pub_en: true
+
+        pcd_save:
+            pcd_save_en: true
+            interval: -1

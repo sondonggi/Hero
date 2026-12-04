@@ -1,0 +1,40 @@
+# Hero AMR <-> 다관절 로봇 TCP 통신 설정
+#
+# Hero (AMR)   : 192.168.1.5  - TCP 서버
+# Robot (다관절): 192.168.1.21 - TCP 클라이언트 (hero.lua)
+
+hero:
+  ip: "192.168.1.5"
+  port: 7930
+
+robot:
+  ip: "192.168.1.21"
+
+protocol:
+  # 로봇 -> Hero
+  ready: "ready"    # 대기 (작업 가능)
+  busy: "busy"      # 작업 중
+  done: "done"      # 작업 완료
+  error_prefix: "error"
+  # Hero -> 로봇
+  start: "START"    # 작업 시작. 실제 전송은 "START,<job>"
+  quit: "QUIT"
+
+# job 은 도착한 노드의 작업 식별자다. local_graph.json 의 work_job 을 쓰고,
+# 없으면 노드 이름으로 대체된다. navi.py 가 경로 출발 시점에
+# robot_arm/work_job (latched) 으로 발행하고 robot_arm_bridge 가 START 에 붙인다.
+# 로봇쪽 robot_main.lua 의 doWork() 분기 이름과 정확히 같아야 하며, 모르는
+# 값이 오면 로봇은 "error,unknown_job:<job>" 을 돌려준다.
+
+# 비전 연동 모드 (vision_robot_bridge.py, AMR_VISION_ROBOT_SEQUENCE.md)
+# 비전 서버(apriltag_detect_v7_amr.py)가 Hero 에서 포트 50000 허브로 돌고,
+# AMR(vision_robot_bridge)과 로봇(v7 Lua)이 각각 클라이언트로 붙는다.
+# 이 모드에서 work_job 은 "pick" 또는 "place" 로 시작해야 한다.
+#   pick*  -> DOCK_DONE_FOR_PICK  / PICKING_DONE 대기
+#   place* -> DOCK_DONE_FOR_PLACE / PLACE_DONE  대기
+vision:
+  host: "127.0.0.1"
+  port: 50000
+  reconnect_sec: 2.0
+  pick_timeout_sec: 240.0   # navi.py robot_work_timeout_sec(300) 보다 짧게
+  place_timeout_sec: 240.0

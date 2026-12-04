@@ -1,0 +1,28 @@
+diff --git a/src/glim/mapping/sub_mapping.cpp b/src/glim/mapping/sub_mapping.cpp
+index 54b0ba9..6e25d38 100644
+--- a/src/glim/mapping/sub_mapping.cpp
++++ b/src/glim/mapping/sub_mapping.cpp
+@@ -7,6 +7,8 @@
+ #include <gtsam/nonlinear/LinearContainerFactor.h>
+ #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+ 
++#include <random>
++
+ #include <gtsam_points/config.hpp>
+ #include <gtsam_points/types/point_cloud_cpu.hpp>
+ #include <gtsam_points/types/point_cloud_gpu.hpp>
+@@ -493,7 +495,13 @@ SubMap::Ptr SubMapping::create_submap(bool force_create) const {
+ #endif
+ 
+   if (submap->frame == nullptr) {
+-    submap->frame = gtsam_points::merge_frames(poses_to_merge, keyframes_to_merge, params.submap_downsample_resolution, params.submap_target_num_points);
++    // NOTE: apt gtsam_points 1.2.1 provides only the 3-arg merge_frames.
++    // Replicate the target-point-count downsampling (see sub_mapping_passthrough.cpp) to keep behavior.
++    submap->frame = gtsam_points::merge_frames(poses_to_merge, keyframes_to_merge, params.submap_downsample_resolution);
++    if (params.submap_target_num_points > 0 && submap->frame->size() > static_cast<size_t>(params.submap_target_num_points)) {
++      std::mt19937 mt(submap->frame->size() * 4312 + 643145);
++      submap->frame = gtsam_points::random_sampling(submap->frame, static_cast<double>(params.submap_target_num_points) / submap->frame->size(), mt);
++    }
+   }
+   logger->debug("|merged_submap|={}", submap->frame->size());
+ 

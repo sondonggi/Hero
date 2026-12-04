@@ -1,0 +1,40 @@
+<launch>
+    <!--
+        2026-04-21 Calibration iterations (from rosbag analysis):
+          v1 (original):  md_robot_node=0.089, odom_publisher=0.09  (inconsistent)
+                          wheel/iAHRS yaw = 0.968  (3.2% low)
+                          wheel/LIO  fwd  = 0.971  (2.9% low)
+          v2 (0.0926 both): wheel/iAHRS yaw = 1.030  (3.0% HIGH, over-corrected)
+                            wheel/LIO  fwd  = 0.978  (2.2% low; real slip)
+          v3 (current 0.090 both): target wheel/iAHRS yaw ≈ 1.001.
+                            Linear short-fall (~2-3%) is actual wheel slip that
+                            cannot be removed by the radius parameter alone.
+
+          - wheel_length (track width) left at 0.58 m.
+          - TODO: md_robot_node publishes /wheel/odom stamp ~94 ms behind IMU;
+            check that header.stamp uses the measurement time, not the publish time.
+    -->
+    <!-- 모터 제어 노드 -->
+    <node pkg="md" exec="md_robot_node" name="md_robot_node" output="screen">
+        <param name = "use_MDUI"          value = "0"/>
+        <param name = "serial_port"       value = "ttymotor"/>
+        <param name = "serial_baudrate"   value = "115200"/>
+        <param name = "wheel_radius"      value = "0.090"/>
+        <param name = "wheel_length"      value = "0.584"/>
+        <param name = "reduction"         value = "4.33"/>
+        <param name = "reverse_direction" value = "0"/>
+        <param name = "maxrpm"            value = "700"/>
+        <param name = "enable_encoder"    value = "1"/>
+        <param name = "encoder_PPR"       value = "5542"/>
+        <param name = "slow_start"        value = "300"/>
+        <param name = "slow_down"         value = "300"/>
+    </node>
+
+    <node pkg="md" exec="odom_publisher" name="odom_publisher" output="screen">
+        <param name="wheel_radius"     value="0.090"/>
+        <param name="wheel_length"     value="0.584"/>
+        <param name="reduction"        value="4.33"/>
+        <param name="encoder_ppr"      value="5542"/>
+    </node>
+</launch>
+

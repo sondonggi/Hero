@@ -1,0 +1,93 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <link name="left_wheel">
+    <inertial>
+      <origin xyz="0 0 0"/>
+      <mass value="3.4"/>
+      <inertia ixx="0.02" ixy="0.0" ixz="0.0" iyy="0.02" iyz="0.0" izz="0.02"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 0.04 0" rpy="0 0 -1.5708"/>
+      <geometry>
+        <cylinder length="0.07" radius="0.07955"/> 
+      </geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 0.04 0" rpy="0 0 -1.5708"/>
+        <geometry>
+            <mesh filename="package://hero/meshes/inwheel.stl" scale="0.001 0.001 0.001"/>
+        </geometry>
+        <material name="black">
+          <color rgba="0 0 0 1.0"/>
+        </material>
+    </visual>
+  </link>
+
+  <joint name="base_left_wheel" type="continuous">
+    <origin xyz="0 0.278 0" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="left_wheel"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+
+  <gazebo reference="left_wheel">
+    <material>Gazebo/Black</material>
+  </gazebo>
+
+  <!-- Right Wheel -->
+  <link name="right_wheel">
+    <inertial>
+      <origin xyz="0 0 0"/>
+      <mass value="3.4"/>
+      <inertia ixx="0.02" ixy="0.0" ixz="0.0" iyy="0.02" iyz="0.0" izz="0.02"/>
+    </inertial>
+    <collision>
+      <origin xyz="0 -0.04 0" rpy="0 0 1.5708"/>
+      <geometry>
+        <cylinder length="0.07" radius="0.07955"/>
+      </geometry>
+    </collision>
+    <visual>
+      <origin xyz="0 -0.04 0" rpy="0 0 1.5708"/>
+        <geometry>
+            <mesh filename="package://hero/meshes/inwheel.stl" scale="0.001 0.001 0.001"/>
+        </geometry>
+        <material name="black">
+          <color rgba="0 0 0 1.0"/>
+        </material>
+    </visual>
+  </link>
+
+  <joint name="base_right_wheel" type="continuous">
+    <origin xyz="0 -0.278 0" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="right_wheel"/>
+    <axis xyz="0 1 0"/>
+  </joint>
+
+  <gazebo reference="right_wheel">
+    <material>Gazebo/Black</material>
+  </gazebo>
+
+  <!-- Transmissions for the Differential Drive -->
+  <transmission name="base_left_wheel_trans">
+    <type>transmission_interface/SimpleTransmission</type>
+    <joint name="base_left_wheel">
+      <hardwareInterface>hardware_interface/VelocityJointInterface</hardwareInterface>
+    </joint>
+    <actuator name="base_left_wheel_motor">
+      <mechanicalReduction>4.33</mechanicalReduction> 
+    </actuator>
+  </transmission>
+
+  <transmission name="base_right_wheel_trans">
+    <type>transmission_interface/SimpleTransmission</type>
+    <joint name="base_right_wheel">
+      <hardwareInterface>hardware_interface/VelocityJointInterface</hardwareInterface>
+    </joint>
+    <actuator name="base_right_wheel_motor">
+      <mechanicalReduction>4.33</mechanicalReduction> 
+    </actuator>
+  </transmission>
+</robot>

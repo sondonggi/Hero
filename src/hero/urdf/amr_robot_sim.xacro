@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="hrs_amr">
+  <xacro:include filename="$(find hrs_amr)/urdf/include_sim/base_link.xacro"/>
+  <xacro:include filename="$(find hrs_amr)/urdf/include_sim/wheels.xacro"/>
+  <xacro:include filename="$(find hrs_amr)/urdf/include_sim/caster_wheels.xacro"/>
+  <xacro:include filename="$(find hrs_amr)/urdf/include_sim/lidar_sensor_f.xacro"/>
+  <!--<xacro:include filename="$(find hrs_amr)/urdf/include/lidar_sensor_r.xacro"/>-->
+  <xacro:include filename="$(find hrs_amr)/urdf/include_sim/imu.xacro"/>
+
+  <!-- Plugins and additional configurations-->
+  <gazebo>
+    <plugin name="differential_drive_controller" filename="libgazebo_ros_diff_drive.so">
+      <legacyMode>false</legacyMode>
+      <publishWheelTF>true</publishWheelTF>
+      <updateRate>100</updateRate>
+      <publishWheelJointState>true</publishWheelJointState>
+      <robotNamespace>/</robotNamespace>
+      <alwaysOn>true</alwaysOn>
+      <leftJoint>base_left_wheel</leftJoint>
+      <rightJoint>base_right_wheel</rightJoint>
+      <wheelSeparation>0.488</wheelSeparation>
+      <wheelDiameter>0.12</wheelDiameter>
+      <wheelAcceleration>0</wheelAcceleration>
+      <wheelTorque>15</wheelTorque>
+      <commandTopic>cmd_vel</commandTopic>
+      <odometryTopic>odom</odometryTopic>
+      <odometryFrame>odom</odometryFrame>
+      <publishOdomTF>true</publishOdomTF>
+      <robotBaseFrame>base_link</robotBaseFrame>
+    </plugin>
+  </gazebo>
+</robot>

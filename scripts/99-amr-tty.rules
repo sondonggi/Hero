@@ -1,0 +1,12 @@
+# AMR serial device udev rules (installed to /etc/udev/rules.d/ by setup_robot.sh).
+#
+# These create stable /dev/tty* symlinks regardless of USB enumeration order.
+# The motor controller is matched by its FTDI USB serial number, which is
+# UNIQUE PER ADAPTER -- so on a new robot you MUST update @MOTOR_SERIAL@ to that
+# robot's adapter serial. setup_robot.sh can detect and fill this in for you.
+#
+# To find a device's serial manually:
+#   udevadm info -a -n /dev/ttyUSB0 | grep -m1 '{serial}'
+
+# Motor controller (MD robot driver) -> /dev/ttymotor
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="@MOTOR_SERIAL@", SYMLINK+="ttymotor"

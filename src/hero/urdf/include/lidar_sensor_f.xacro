@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <link name="mid360_link">
+    <inertial>
+      <origin xyz="-0.3 -0.075 -0.015"/>
+      <mass value="1"/>
+      <inertia ixx="0.01" ixy="0.0" ixz="0.0" iyy="0.01" iyz="0.0" izz="0.01"/>
+    </inertial>
+
+    <collision>
+      <origin xyz="0 0 0"/>
+      <geometry>
+        <box size="0.07 0.07 0.04"/>
+      </geometry>
+    </collision>
+
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.07 0.07 0.04"/>
+      </geometry>
+      <material name="black">
+        <color rgba="0 0 0 1.0"/>
+      </material>
+    </visual>
+  </link>
+
+  <!--
+    base_link -> mid360_link extrinsic.
+    2026-06-29: refined with tf_rotation_logger after hardware measurement.
+      x: +0.269 m forward from the wheel-axis center
+      y: -0.175 m to the robot's right (ROS +Y is left)
+      z: +0.26 m retained from the previous mount estimate
+    TODO: verify Z and rpy with a ruler + spirit level; the analysis
+    cannot determine them from XY-plane motion alone.
+  -->
+  <joint name="mid360_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="0.269 -0.175 0.26"/>
+    <parent link="base_link"/>
+    <child link="mid360_link"/>
+  </joint>
+
+</robot>

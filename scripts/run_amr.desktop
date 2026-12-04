@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=AMR 실행
+Name[en]=Run AMR
+Comment=AMR 스택 실행 (run_amr.sh)
+Exec=/home/hrs/amr_ws/scripts/run_amr_desktop.sh
+Path=/home/hrs/amr_ws
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;
+StartupNotify=true

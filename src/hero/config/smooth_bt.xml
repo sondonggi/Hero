@@ -1,0 +1,14 @@
+<root main_tree_to_execute="NavigateThroughPoses">
+  <BehaviorTree ID="NavigateThroughPoses">
+    <PipelineSequence name="NavigateThroughPosesPipeline">
+      <RateController hz="10.0">
+        <RecoveryNode number_of_retries="1">
+          <ReactiveFallback name="NavigateWithRetries">
+            <NavigateThroughPoses />
+            <ClearEntireCostmap />
+          </ReactiveFallback>
+        </RecoveryNode>
+      </RateController>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

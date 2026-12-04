@@ -1,0 +1,6 @@
+# 호출벨 매핑 설정 (HMI 관리 탭에서 편집)
+#
+# bells: Bell ID(hex, 대문자) -> 스테이션 이름(local_graph.json 의 node name)
+bells:
+  "2501E28E": "M3-B7-13"   # 1번 벨
+  "2510FB86": "M3-C9-33"   # 2번 벨

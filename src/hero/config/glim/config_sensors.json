@@ -1,0 +1,20 @@
+{
+  "//": "GLIM 센서/IMU 설정 (HERO / Livox MID-360).",
+  "sensors": {
+    "//T_lidar_imu": "LiDAR 프레임 기준 IMU 자세 [x,y,z, qx,qy,qz,qw]. MID-360은 IMU가 LiDAR에 내장되어 오프셋이 매우 작습니다.",
+    "//T_lidar_imu_note": "2026-06-18: FAST-LIO 보정값(fastlio_mid360.yaml, roll=0.52 pitch=3.22 yaw=-0.08deg)으로 적용.",
+    "//T_lidar_imu_note2": "런타임 NDT는 FAST-LIO odom 기준으로 매칭하므로, 맵 좌표 기준을 FAST-LIO와 맞추면 체계적 기울기 오차가 줄어듭니다.",
+    "//T_lidar_imu_verify": "부호/방향 규약 미검증 항목. 새 맵이 identity(이전값)보다 나쁘면 [0,0,0,0,0,0,1] 로 되돌리고 재매핑하세요.",
+    "//T_lidar_imu_note3": "2026-10-22: FAST-LIO 보정값으로 만든 맵(map_20261021_140731)이 전역 최적화 후 출발점 높이가 1.8m 어긋나 identity로 되돌림.",
+    "//T_lidar_imu_fastlio_ref_value": [-0.00687, -0.01004, 0.04437, 0.004559, 0.028086, -0.000836, 0.999595],
+    "T_lidar_imu": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+
+    "imu_fix_rotation": false,
+    "//imu_noise": "MID-360 내장 IMU는 고급형. 기본 노이즈로 충분하나 필요 시 조정.",
+    "imu_acc_noise": 0.01,
+    "imu_gyro_noise": 0.01,
+    "imu_acc_bias_noise": 1e-5,
+    "imu_gyro_bias_noise": 1e-5,
+    "imu_int_noise": 1e-3
+  }
+}
