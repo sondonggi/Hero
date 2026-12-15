@@ -12,9 +12,12 @@
 #
 #   버전 조합:
 #     - glim v1.2.1 태그 : 옛 gtsam(비템플릿 ImuFactor)용 → gtsam 4.3a1 과 빌드 불가.
-#     - glim master      : gtsam 4.3a1(템플릿 ImuFactor)과 호환. 단 sub_mapping.cpp 의
-#                          4-인자 merge_frames() 한 곳만 apt gtsam_points 1.2.1(3-인자)과
-#                          불일치 → 아래에서 소스 패치로 3-인자 + random_sampling 으로 대체.
+#     - glim master      : gtsam 4.3a1(템플릿 ImuFactor)과 호환. apt gtsam_points 1.2.2 와
+#                          어긋나는 두 곳만 아래에서 소스 패치한다.
+#                          1) sub_mapping.cpp 의 4-인자 merge_frames()
+#                             → 3-인자 + random_sampling (1.2.1 호환, 1.2.2 에도 안전)
+#                          2) odometry_estimation_gpu.cpp 의 frames.has_index()
+#                             → size()/inner_size() 범위 검사 (has_index 는 1.2.2 이후 API)
 #     => master 사용 + 최소 패치가 가장 가볍고 확실(gtsam_points 소스 빌드 불필요).
 #
 # 사용법:
@@ -80,6 +83,26 @@ open(p, "w").write(s.replace(old, new))
 PYEOF
 else
   echo "    - sub_mapping.cpp 이미 패치됨(또는 대상 없음) → 건너뜀"
+fi
+
+# --- 패치: has_index() → 1.2.2 public API (size / inner_size) ---
+# upstream has_index(index): index 가 [total_size - data.size(), total_size) 안에 있는지.
+# 설치된 헤더에는 메서드가 없고, size()==total_size, inner_size()==data.size() 는 있다.
+ODOM_GPU="$WS/src/glim/src/glim/odometry/odometry_estimation_gpu.cpp"
+if grep -q 'frames.has_index(target)' "$ODOM_GPU"; then
+  echo "    - odometry_estimation_gpu.cpp has_index 패치 적용"
+  python3 - "$ODOM_GPU" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "    if (target < 0 || !frames.has_index(target)) {"
+new = ("    // gtsam_points<=1.2.2 IndexedSlidingWindow has no has_index.\n"
+       "    if (target < 0 || static_cast<size_t>(target) < frames.size() - frames.inner_size() || static_cast<size_t>(target) >= frames.size()) {")
+assert old in s, "has_index 패치 대상 라인을 찾지 못함"
+open(p, "w").write(s.replace(old, new, 1))
+PYEOF
+else
+  echo "    - odometry_estimation_gpu.cpp 이미 패치됨(또는 대상 없음) → 건너뜀"
 fi
 
 # glim_ext: 자동 루프 클로저(ScanContext)용 thirdparty 서브모듈 초기화.
