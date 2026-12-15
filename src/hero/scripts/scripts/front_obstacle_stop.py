@@ -98,7 +98,7 @@ class FrontObstacleStop(Node):
         # 출력(cmd_vel_safe) 선속도가 커질 때만 적용하는 가속 한계. 장애물·비상정지
         # 해제나 재출발 순간 RPP 가 내던 속도로 튀어 나가지 않게 한다. 감속은 즉시.
         # 시작값은 모터 불감대를 넘는 최소 속도라 0 에서 바로 올라간다.
-        self.declare_parameter("linear_accel_limit", 0.3)
+        self.declare_parameter("linear_accel_limit", 0.18)
         self.declare_parameter("linear_start_vel", 0.15)
 
         self.stop_distance = float(self.get_parameter("stop_distance_m").value)

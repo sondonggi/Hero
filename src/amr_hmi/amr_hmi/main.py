@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,7 +46,7 @@ from amr_hmi.error_events import (
     ros_severity_name,
 )
 
-from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap,
     QPolygonF,
@@ -68,12 +69,15 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProxyStyle,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QStyle,
     QStyleOptionButton,
+    QStyleOptionViewItem,
+    QStyledItemDelegate,
     QStylePainter,
     QTabWidget,
     QTextEdit,
@@ -254,6 +258,8 @@ NDT_ALARM_CLEAR_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_CLEAR_SEC', '2.0'
 LOCALIZATION_LOST_GRACE_SEC = 3.0
 SLOW_GOAL_PREFIX = 'slow@'
 JOG_PUBLISH_MS = 50
+# 터치 뗌이 유실돼 버튼이 눌린 채 굳어도 로봇이 계속 가지 않도록 한 번 누름의 최대 이동 시간.
+JOG_MAX_HOLD_SEC = float(os.environ.get('HERO_HMI_JOG_MAX_HOLD_SEC', '15.0'))
 # (이름, 선속도 m/s, 각속도 rad/s). 상한은 게이트가 0.3 m/s, 0.2 rad/s 로 다시 강제한다.
 JOG_SPEEDS = (
     ('저속', 0.10, 0.10),
@@ -266,6 +272,14 @@ DRIVE_VIEW_EXIT_SEC = 2.0
 # 출발지는 이 반경 안의 가장 가까운 노드로 표시한다. 없으면 "현재 위치".
 DRIVE_FROM_RADIUS_M = 1.5
 # 노드가 속한 공정. 그래프 노드의 'process' 키에 저장하며 '' 는 없음.
+# 시퀀스 탭에서 시퀀스에 연결할 수 있는 설비 TCP 요청 (cmd, 표시 이름).
+# AMR_SOCKET_PROTOCOL_SPECIFICATION 의 요청 cmd 와 같아야 한다.
+TCP_REQUEST_TYPES = (
+    ('SUPPLY_REQ', 'SUPPLY_REQ (자재 공급 요청)'),
+)
+TCP_REQUEST_DEFAULT_EQP = 'EQP_01'
+TCP_REQUEST_DEFAULT_PORT = 'PORT_01'
+
 NODE_PROCESS_NONE = '없음'
 NODE_PROCESSES = (
     '사출 in', '사출 out',
@@ -315,6 +329,12 @@ class HmiRosNode(Node):
             String, 'drive_mode', latched_qos()
         )
         self.manual_cmd_pub = self.create_publisher(Twist, 'cmd_vel_manual', 10)
+        # vision_robot_bridge 가 받아 비전 허브를 거쳐 로봇에 GRIPPER_OPEN/CLOSE 를 보낸다.
+        self.gripper_pub = self.create_publisher(String, 'robot_arm/gripper', 10)
+        self._robot_arm_connected = False
+        self.create_subscription(
+            Bool, 'robot_arm/connected', self._on_robot_arm_connected, latched_qos()
+        )
         self.resume_pub = self.create_publisher(Empty, 'navigation_resume', 10)
         self._resume_pending = False
         self.create_subscription(
@@ -410,6 +430,9 @@ class HmiRosNode(Node):
             'Odometry',
             self._on_fastlio_odom,
             reliable_qos(),
+            # ~100 Hz and only used as a liveness stamp: skip deserialization so the
+            # ROS thread does not hold the GIL away from the Qt UI thread.
+            raw=True,
         )
 
         self.create_subscription(
@@ -443,6 +466,15 @@ class HmiRosNode(Node):
         self.create_subscription(RosLog, 'rosout', self._on_rosout, 100)
         self.create_subscription(
             Bool, 'io/estop_engaged', self._on_physical_estop, latched_qos()
+        )
+        # 통신 탭: equipment_tcp_server 의 설비 송수신 로그와 1초 주기 상태 요약
+        self._equipment_log: queue.Queue = queue.Queue(maxsize=2000)
+        self._equipment_lock = threading.Lock()
+        self._equipment_status: Optional[Dict[str, Any]] = None
+        self._equipment_status_time = 0.0
+        self.create_subscription(String, 'equipment/log', self._on_equipment_log, 100)
+        self.create_subscription(
+            String, 'equipment/status', self._on_equipment_status, latched_qos()
         )
 
         self.create_timer(0.05, self._poll_tf_pose)
@@ -740,6 +772,44 @@ class HmiRosNode(Node):
             except queue.Empty:
                 return events
 
+    def _on_equipment_log(self, msg: String) -> None:
+        try:
+            entry = json.loads(msg.data)
+        except ValueError:
+            return
+        if not isinstance(entry, dict):
+            return
+        try:
+            self._equipment_log.put_nowait(entry)
+        except queue.Full:
+            pass
+
+    def _on_equipment_status(self, msg: String) -> None:
+        try:
+            status = json.loads(msg.data)
+        except ValueError:
+            return
+        if isinstance(status, dict):
+            with self._equipment_lock:
+                self._equipment_status = status
+                self._equipment_status_time = time.time()
+
+    def drain_equipment_log(self) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        while True:
+            try:
+                entries.append(self._equipment_log.get_nowait())
+            except queue.Empty:
+                return entries
+
+    @property
+    def equipment_status(self) -> Tuple[Optional[Dict[str, Any]], float]:
+        """(마지막 상태, 받은 지 몇 초). 받은 적 없으면 (None, inf)."""
+        with self._equipment_lock:
+            if self._equipment_status is None:
+                return None, float('inf')
+            return dict(self._equipment_status), time.time() - self._equipment_status_time
+
     @property
     def robot_work_required(self) -> bool:
         with self._robot_work_lock:
@@ -750,7 +820,7 @@ class HmiRosNode(Node):
         with self._robot_work_lock:
             return self._robot_work_done
 
-    def _on_fastlio_odom(self, _msg: Odometry) -> None:
+    def _on_fastlio_odom(self, _msg: bytes) -> None:
         with self._pose_lock:
             self._last_odom_time = time.time()
 
@@ -786,6 +856,19 @@ class HmiRosNode(Node):
         msg.linear.x = float(linear)
         msg.angular.z = float(angular)
         self.manual_cmd_pub.publish(msg)
+
+    def _on_robot_arm_connected(self, msg: Bool) -> None:
+        self._robot_arm_connected = bool(msg.data)
+
+    @property
+    def robot_arm_connected(self) -> bool:
+        return self._robot_arm_connected
+
+    def send_gripper(self, command: str) -> None:
+        msg = String()
+        msg.data = command
+        self.gripper_pub.publish(msg)
+        self.get_logger().info(f'HMI gripper: {command}')
 
     def resume_navigation(self) -> None:
         self.resume_pub.publish(Empty())
@@ -987,6 +1070,35 @@ def light_stylesheet(dark_css: str) -> str:
     return css + LIGHT_STYLE_OVERRIDES
 
 
+class ForegroundTextDelegate(QStyledItemDelegate):
+    """스타일시트의 QListWidget::item color 가 항목별 글자색을 덮어쓰므로 글자는 직접 그린다."""
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text, opt.text = opt.text, ''
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+        brush = index.data(Qt.ForegroundRole)
+        if opt.state & QStyle.State_Selected:
+            color = QColor('#ffffff')
+        elif brush is not None:
+            color = brush.color()
+        else:
+            color = opt.palette.text().color()
+        font = widget.font() if widget is not None else opt.font
+        rect = opt.rect.adjusted(8, 0, -6, 0)
+        painter.save()
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(
+            rect, int(Qt.AlignVCenter | Qt.AlignLeft),
+            QFontMetrics(font).elidedText(text, Qt.ElideRight, rect.width()),
+        )
+        painter.restore()
+
+
 class ArrowWidget(QWidget):
     """칸 크기에 맞춰 굵은 오른쪽 화살표를 그린다."""
 
@@ -1142,6 +1254,53 @@ class FitTextButton(QPushButton):
             baseline = row_top + (line_h - tight.height()) / 2.0 - tight.y()
             painter.drawText(QPointF(x, baseline), line)
         painter.end()
+
+
+# 터치 한 번은 0.05~0.1초라 손을 떼면 눌림 색이 거의 안 보인다. 뗀 뒤에도
+# 눌림(:pressed) 색을 이 시간까지 유지한다.
+PRESS_FEEDBACK_MIN_MS = 180
+
+
+class PressFeedbackStyle(QProxyStyle):
+    """앱의 모든 QPushButton 이 눌림 색을 최소 PRESS_FEEDBACK_MIN_MS 동안 보이게 한다.
+
+    스타일시트 스타일도 기본 스타일의 polish() 를 부르므로, 나중에 만들어지는
+    버튼까지 여기서 한 번씩 연결된다. 조그 버튼은 누르고 있는 동안만 움직여야
+    하므로 제외한다.
+    """
+
+    def polish(self, target):
+        if isinstance(target, QPushButton) and not target.property('_press_feedback'):
+            if target.objectName() != 'JogButton':
+                target.setProperty('_press_feedback', True)
+                state = {'since': 0.0, 'gen': 0}
+                target.pressed.connect(lambda s=state: self._on_pressed(s))
+                target.released.connect(lambda b=target, s=state: self._on_released(b, s))
+        return super().polish(target)
+
+    @staticmethod
+    def _on_pressed(state) -> None:
+        state['since'] = time.monotonic()
+        state['gen'] += 1
+
+    @staticmethod
+    def _on_released(button: QPushButton, state) -> None:
+        remain_ms = PRESS_FEEDBACK_MIN_MS - (time.monotonic() - state['since']) * 1000.0
+        if remain_ms <= 0:
+            return
+        gen = state['gen']
+        button.setDown(True)
+
+        def clear() -> None:
+            # 그새 다시 눌렸으면 그 누름이 상태를 가진다.
+            if state['gen'] != gen:
+                return
+            try:
+                button.setDown(False)
+            except RuntimeError:
+                pass  # 목록을 다시 그리며 버튼이 지워진 경우
+
+        QTimer.singleShot(int(remain_ms), clear)
 
 
 # 주행 화면 공정 바탕색. 공정 이름에 들어 있는 낱말로 고른다.
@@ -2053,6 +2212,7 @@ class AmrHmiWindow(QMainWindow):
         self._jog_button: Optional[QPushButton] = None
         self._jog_dir = (0.0, 0.0)
         self._jog_speed_index = 0
+        self._jog_started = 0.0
         self._jog_timer = QTimer(self)
         self._jog_timer.setInterval(JOG_PUBLISH_MS)
         self._jog_timer.timeout.connect(self._on_jog_timer)
@@ -2080,6 +2240,9 @@ class AmrHmiWindow(QMainWindow):
         self._sequences: Dict[str, List[str]] = {}   # 스테이션 -> 경유점 이름 순서
         # "sequence_models" 키: 스테이션 -> 시퀀스를 수행하는 제품 모델명
         self._sequence_models: Dict[str, str] = {}
+        # "tcp_requests" 키: 스테이션 -> {"cmd","eqpId","portId"}. 설비가 TCP 로 이
+        # 요청을 보내면 equipment_tcp_server 가 호출벨과 같은 경로로 이 시퀀스를 시작한다.
+        self._tcp_requests: Dict[str, Dict[str, str]] = {}
         self._seq_edit_station: Optional[str] = None  # 현재 편집 중인 호출벨
         self._seq_edit_steps: List[str] = []          # 편집 중 경유점 이름(작업본)
         self._seq_edit_dirty: bool = False            # 미저장 변경 여부
@@ -2200,6 +2363,8 @@ class AmrHmiWindow(QMainWindow):
         self.tabs.addTab(self.manage_tab, '관리')
         self.mission_tab = self._build_mission_tab()
         self.tabs.addTab(self.mission_tab, '미션')
+        self.comm_tab = self._build_comm_tab()
+        self.tabs.addTab(self.comm_tab, '통신')
 
         # 헤더(비상정지)는 그대로 두고 아래 영역만 탭 ↔ 주행 화면으로 바꾼다.
         self.main_stack = QStackedWidget()
@@ -2506,6 +2671,299 @@ class AmrHmiWindow(QMainWindow):
         self._mission_info: Dict[str, Any] = {}
         self._update_mission_buttons()
         return tab
+
+    # ----- 통신 탭 (설비 TCP) ----------------------------------------------
+    COMM_LOG_MAX = 1000
+    COMM_STATUS_STALE_SEC = 3.0
+
+    def _build_comm_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName('TabPage')
+        layout = QHBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+
+        log_card = self._card()
+        v = QVBoxLayout(log_card)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        title_row.addWidget(self._title('설비 송수신 로그'))
+        self.comm_count_label = QLabel('')
+        self.comm_count_label.setObjectName('HintLabel')
+        title_row.addWidget(self.comm_count_label)
+        title_row.addStretch(1)
+        self.comm_hb_btn = QPushButton('Heartbeat 표시')
+        self.comm_scroll_btn = QPushButton('자동 스크롤')
+        for btn in (self.comm_hb_btn, self.comm_scroll_btn):
+            btn.setObjectName('ModeChoiceButton')
+            btn.setCheckable(True)
+            btn.setFixedHeight(40)
+        self.comm_scroll_btn.setChecked(True)
+        self.comm_hb_btn.toggled.connect(lambda _c: self._comm_rebuild_list())
+        self.comm_scroll_btn.toggled.connect(
+            lambda checked: checked and self.comm_log_list.scrollToBottom()
+        )
+        self.comm_clear_btn = QPushButton('지우기')
+        self.comm_clear_btn.setFixedHeight(40)
+        self.comm_clear_btn.clicked.connect(self._comm_clear)
+        title_row.addWidget(self.comm_hb_btn)
+        title_row.addWidget(self.comm_scroll_btn)
+        title_row.addWidget(self.comm_clear_btn)
+        v.addLayout(title_row)
+
+        legend = QLabel('▶ 설비 → AMR (수신)     ◀ AMR → 설비 (송신)     ● 이벤트')
+        legend.setObjectName('HintLabel')
+        v.addWidget(legend)
+
+        self.comm_log_list = self._configure_scroll_list(QListWidget())
+        self.comm_log_list.setStyleSheet(
+            'QListWidget { font-family: "Noto Sans Mono CJK KR", "DejaVu Sans Mono", monospace;'
+            ' font-size: 13px; }'
+            ' QListWidget::item { padding: 2px 6px; margin: 0px; }'
+        )
+        self.comm_log_list.setItemDelegate(ForegroundTextDelegate(self.comm_log_list))
+        self.comm_log_list.itemSelectionChanged.connect(self._comm_show_selected)
+        v.addWidget(self.comm_log_list, stretch=1)
+
+        self.comm_detail = QTextEdit()
+        self.comm_detail.setReadOnly(True)
+        self.comm_detail.setFixedHeight(78)
+        self.comm_detail.setPlaceholderText('로그를 누르면 원본 메시지(JSON)가 여기 표시됩니다.')
+        v.addWidget(self.comm_detail)
+        layout.addWidget(log_card, stretch=5)
+
+        side = self._card()
+        side.setFixedWidth(300)
+        s = QVBoxLayout(side)
+        s.setContentsMargins(10, 8, 10, 8)
+        s.setSpacing(6)
+        s.addWidget(self._title('설비 연결'))
+        self.comm_conn_badge = QLabel('')
+        self.comm_conn_badge.setAlignment(Qt.AlignCenter)
+        self.comm_conn_badge.setFixedHeight(44)
+        s.addWidget(self.comm_conn_badge)
+
+        def form(rows: List[Tuple[str, str]]) -> Dict[str, QLabel]:
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(4)
+            labels: Dict[str, QLabel] = {}
+            for r, (key, caption) in enumerate(rows):
+                cap = QLabel(caption)
+                cap.setObjectName('FieldLabel')
+                cap.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+                val = QLabel('-')
+                val.setWordWrap(True)
+                grid.addWidget(cap, r, 0)
+                grid.addWidget(val, r, 1)
+                labels[key] = val
+            grid.setColumnStretch(1, 1)
+            s.addLayout(grid)
+            return labels
+
+        self.comm_conn_fields = form([
+            ('peer', '설비 주소'),
+            ('listen', 'AMR 서버'),
+            ('hb', 'Heartbeat'),
+        ])
+        s.addSpacing(6)
+        s.addWidget(self._title('공급 요청'))
+        self.comm_req_fields = form([
+            ('req', '진행 중'),
+            ('where', '설비/투입구'),
+            ('seq', '시퀀스'),
+            ('stage', '단계'),
+            ('last', '최근 결과'),
+            ('pending', '완료보고 대기'),
+        ])
+        s.addSpacing(6)
+        s.addWidget(self._title('TCP 요청 매핑'))
+        self.comm_map_label = QLabel('-')
+        self.comm_map_label.setWordWrap(True)
+        s.addWidget(self.comm_map_label)
+        s.addStretch(1)
+        layout.addWidget(side)
+
+        self._comm_entries: deque = deque(maxlen=self.COMM_LOG_MAX)
+        self.comm_timer = QTimer(self)
+        self.comm_timer.timeout.connect(self._refresh_comm)
+        self.comm_timer.start(300)
+        self._refresh_comm()
+        return tab
+
+    @staticmethod
+    def _comm_is_heartbeat(entry: Dict[str, Any]) -> bool:
+        return entry.get('dir') in ('rx', 'tx') and '"HEARTBEAT' in str(entry.get('text', ''))
+
+    @staticmethod
+    def _comm_summary(text: str) -> str:
+        """JSON 메시지를 cmd 와 핵심 필드만 한 줄로 줄인다."""
+        try:
+            msg = json.loads(text)
+        except ValueError:
+            return text
+        if not isinstance(msg, dict):
+            return text
+        parts = [str(msg.get('cmd', '?'))]
+        if msg.get('reqId'):
+            parts.append(f"reqId={msg['reqId']}")
+        if msg.get('eqpId') or msg.get('portId'):
+            parts.append(f"{msg.get('eqpId', '')}/{msg.get('portId', '')}".strip('/'))
+        if 'matCode' in msg or 'qty' in msg:
+            parts.append(f"{msg.get('matCode', '')} x{msg.get('qty', '')}")
+        if msg.get('result'):
+            parts.append(str(msg['result']))
+        if msg.get('errCode') and msg.get('errCode') != '0000':
+            parts.append(str(msg['errCode']))
+        if msg.get('msg'):
+            parts.append(f"\"{msg['msg']}\"")
+        return '  '.join(parts)
+
+    @staticmethod
+    def _comm_num(value: Any, default: float) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return number if math.isfinite(number) else default
+
+    def _comm_make_item(self, entry: Dict[str, Any]) -> QListWidgetItem:
+        direction = entry.get('dir', 'event')
+        text = str(entry.get('text', ''))
+        t = self._comm_num(entry.get('t'), time.time())
+        stamp = time.strftime('%H:%M:%S', time.localtime(t)) + f'.{int((t % 1) * 1000):03d}'
+        if direction == 'rx':
+            arrow, body = '▶ 설비→AMR', self._comm_summary(text)
+            color = themed('#93c5fd', '#0369a1')
+        elif direction == 'tx':
+            arrow, body = '◀ AMR→설비', self._comm_summary(text)
+            color = themed('#86efac', '#15803d')
+        else:
+            arrow, body = '● 이벤트  ', text
+            color = themed('#fcd34d', '#b45309')
+        if entry.get('level') == 'error' or '"NG"' in text:
+            color = themed('#fca5a5', '#b91c1c')
+        if self._comm_is_heartbeat(entry):
+            color = themed('#64748b', '#7d95aa')
+        item = QListWidgetItem(f'{stamp}  {arrow}  {body}')
+        item.setForeground(QColor(color))
+        item.setData(Qt.UserRole, text)
+        return item
+
+    def _comm_rebuild_list(self) -> None:
+        show_hb = self.comm_hb_btn.isChecked()
+        self.comm_log_list.clear()
+        for entry in self._comm_entries:
+            if show_hb or not self._comm_is_heartbeat(entry):
+                self.comm_log_list.addItem(self._comm_make_item(entry))
+        if self.comm_scroll_btn.isChecked():
+            self.comm_log_list.scrollToBottom()
+
+    def _comm_clear(self) -> None:
+        self._comm_entries.clear()
+        self.comm_log_list.clear()
+        self.comm_detail.clear()
+
+    def _comm_show_selected(self) -> None:
+        item = self.comm_log_list.currentItem()
+        if item is None:
+            return
+        raw = str(item.data(Qt.UserRole) or '')
+        try:
+            raw = json.dumps(json.loads(raw), ensure_ascii=False, separators=(', ', ': '))
+        except ValueError:
+            pass
+        self.comm_detail.setPlainText(raw)
+
+    def _refresh_comm(self) -> None:
+        # 타이머 슬롯에서 예외가 나면 PyQt 가 HMI 전체를 종료하므로 통신 탭 오류는 여기서 막는다.
+        for part in (self._refresh_comm_log, self._refresh_comm_status):
+            try:
+                part()
+            except Exception as exc:  # noqa: BLE001
+                text = f'통신 탭 갱신 오류: {type(exc).__name__}: {exc}'
+                if text != getattr(self, '_comm_last_error', ''):
+                    self._comm_last_error = text
+                    self._log(text)
+
+    def _refresh_comm_log(self) -> None:
+        new_entries = [e for e in self.ros_node.drain_equipment_log() if isinstance(e, dict)]
+        if new_entries:
+            show_hb = self.comm_hb_btn.isChecked()
+            for entry in new_entries:
+                self._comm_entries.append(entry)
+                if show_hb or not self._comm_is_heartbeat(entry):
+                    self.comm_log_list.addItem(self._comm_make_item(entry))
+            while self.comm_log_list.count() > self.COMM_LOG_MAX:
+                self.comm_log_list.takeItem(0)
+            if self.comm_scroll_btn.isChecked():
+                self.comm_log_list.scrollToBottom()
+        self._set_label_text(self.comm_count_label, f'{self.comm_log_list.count()}줄')
+
+    def _refresh_comm_status(self) -> None:
+        status, age = self.ros_node.equipment_status
+        if status is None or age > self.COMM_STATUS_STALE_SEC:
+            badge, fg, bg = '통신 노드 응답 없음', themed('#cbd5e1', '#475569'), themed('#1e293b', '#e2e8f0')
+            status = {}
+        elif status.get('connected'):
+            badge, fg, bg = '● 설비 연결됨', '#ffffff', themed('#166534', '#16a34a')
+        else:
+            badge, fg, bg = '● 설비 미접속 (접속 대기)', '#ffffff', themed('#7f1d1d', '#dc2626')
+        self._set_label_text(self.comm_conn_badge, badge)
+        style = (f'background: {bg}; color: {fg}; border-radius: 8px;'
+                 ' font-size: 17px; font-weight: 700;')
+        if self.comm_conn_badge.styleSheet() != style:
+            self.comm_conn_badge.setStyleSheet(style)
+
+        f = self.comm_conn_fields
+        eq_ip = status.get('equipment_ip', '')
+        self._set_label_text(
+            f['peer'], status.get('peer') or (f'{eq_ip} 접속 대기' if eq_ip else '-'))
+        self._set_label_text(
+            f['listen'], f"{status.get('listen', '-')}  ({status.get('amr_id', '-')})")
+        hb_age = self._comm_num(status.get('last_hb_age'), -1.0)
+        hb_timeout = self._comm_num(status.get('hb_timeout'), 0.0)
+        if hb_age < 0:
+            hb_text = '수신 없음'
+        else:
+            hb_text = f'{hb_age:.1f}초 전 수신'
+            if status.get('connected') and hb_timeout and hb_age > hb_timeout / 2:
+                hb_text += '  (지연)'
+        self._set_label_text(f['hb'], hb_text)
+
+        r = self.comm_req_fields
+        act = status.get('active')
+        if isinstance(act, dict) and act:
+            self._set_label_text(r['req'], str(act.get('reqId', '')))
+            self._set_label_text(
+                r['where'], f"{act.get('eqpId', '')}/{act.get('portId', '')}"
+                f"  ({act.get('matCode', '')} x{act.get('qty', '')})")
+            self._set_label_text(r['seq'], str(act.get('station', '')))
+            self._set_label_text(r['stage'], '로봇 공급 중' if act.get('supplying') else '시퀀스 수행 중')
+        else:
+            for key in ('req', 'where', 'seq', 'stage'):
+                self._set_label_text(r[key], '없음' if key == 'req' else '-')
+        last = status.get('last_done')
+        if isinstance(last, dict) and last:
+            self._set_label_text(
+                r['last'], f"{last.get('reqId', '')}  {last.get('result', '')} "
+                f"{last.get('errCode', '')}\n{last.get('msg', '')}")
+        else:
+            self._set_label_text(r['last'], '-')
+        pending = int(self._comm_num(status.get('pending'), 0))
+        parked = int(self._comm_num(status.get('parked'), 0))
+        pending_text = f'{pending}건' + (f' (재접속 대기 {parked}건)' if parked else '')
+        self._set_label_text(r['pending'], pending_text if status else '-')
+
+        mapping = status.get('mapping')
+        if not isinstance(mapping, dict):
+            mapping = {}
+        self._set_label_text(
+            self.comm_map_label,
+            '\n'.join(f'SUPPLY_REQ {k} → {v}' for k, v in sorted(mapping.items()))
+            or ('매핑 없음 (시퀀스 탭에서 설정)' if status else '-'))
 
     def _mission_rows_from(self, info: Dict[str, Any]) -> List[Tuple[str, str, str]]:
         """(kind, station, 표시문) 목록. 진행 중 미션이 맨 위, 이후 들어온 순서."""
@@ -3011,7 +3469,7 @@ class AmrHmiWindow(QMainWindow):
             suffix = f'  ·  호출 {mission}'
         if phase == 'serving':
             if self.ros_node.robot_work_required and not self.ros_node.robot_work_done:
-                return '로봇 작업 중 — 끝나면 작업 완료' + suffix, 'manual'
+                return '로봇 작업 중 — 완료 신호 받으면 자동으로 다음 이동' + suffix, 'manual'
             return '도착 — 작업 완료를 눌러 주세요' + suffix, 'done'
         if phase == 'arrived':
             return '도착', 'done'
@@ -3106,6 +3564,25 @@ class AmrHmiWindow(QMainWindow):
         side_layout.addWidget(self.manual_info_label)
         side_layout.addStretch(1)
 
+        self.gripper_caption = QLabel()
+        self.gripper_caption.setObjectName('FieldLabel')
+        side_layout.addWidget(self.gripper_caption)
+        gripper_row = QHBoxLayout()
+        gripper_row.setSpacing(6)
+        # 마지막으로 보낸 명령과 시각. 로봇은 완료를 돌려주지 않으므로 "보냄"까지만 표시한다.
+        self._gripper_last: Optional[Tuple[str, str]] = None
+        self.gripper_open_btn = QPushButton('그리퍼 열림')
+        self.gripper_close_btn = QPushButton('그리퍼 닫힘')
+        for button, command in (
+            (self.gripper_open_btn, 'GRIPPER_OPEN'),
+            (self.gripper_close_btn, 'GRIPPER_CLOSE'),
+        ):
+            button.setObjectName('SecondaryButton')
+            button.setFixedHeight(48)
+            button.clicked.connect(lambda _c=False, cmd=command: self._send_gripper(cmd))
+            gripper_row.addWidget(button)
+        side_layout.addLayout(gripper_row)
+
         spawn_caption = QLabel('스폰 — 로봇을 세운 위치로 초기 위치 재설정')
         spawn_caption.setObjectName('FieldLabel')
         side_layout.addWidget(spawn_caption)
@@ -3141,6 +3618,23 @@ class AmrHmiWindow(QMainWindow):
         self._manual_ui_timer.start(250)
         return tab
 
+    def _gripper_block_reason(self) -> str:
+        if not self.ros_node.robot_arm_connected:
+            return '로봇 연결 안 됨'
+        if self.ros_node.robot_work_required and not self.ros_node.robot_work_done:
+            return '로봇 작업 중'
+        return ''
+
+    def _send_gripper(self, command: str) -> None:
+        reason = self._gripper_block_reason()
+        if reason:
+            self._log(f'그리퍼 {command} 전송 안 함 — {reason}')
+            return
+        self.ros_node.send_gripper(command)
+        self._gripper_last = (command, time.strftime('%H:%M:%S'))
+        self._log(f'그리퍼 {"열림" if command == "GRIPPER_OPEN" else "닫힘"} ({command}) 전송')
+        self._update_manual_panel()
+
     def _set_jog_speed(self, index: int) -> None:
         self._jog_speed_index = index
         for i, button in enumerate(self.jog_speed_buttons):
@@ -3158,22 +3652,46 @@ class AmrHmiWindow(QMainWindow):
             return
         self._jog_button = button
         self._jog_dir = (linear, angular)
+        self._jog_started = time.monotonic()
+        # 조그 중에만 앱 전체 이벤트를 본다(평소에는 Python 필터 비용을 내지 않음).
+        QApplication.instance().installEventFilter(self)
         self._on_jog_timer()
         self._jog_timer.start()
 
     def _stop_jog(self) -> None:
-        if getattr(self, '_jog_button', None) is None:
+        button = getattr(self, '_jog_button', None)
+        if button is None:
             return
         self._jog_button = None
         self._jog_dir = (0.0, 0.0)
         self._jog_timer.stop()
+        QApplication.instance().removeEventFilter(self)
+        # 터치 취소(그놈 제스처 등)로 뗌이 안 오면 버튼이 눌린 채 남아 다른 버튼까지 막힌다.
+        if button.isDown():
+            button.setDown(False)
+        grabber = QWidget.mouseGrabber()
+        if grabber is not None:
+            grabber.releaseMouse()
         for _ in range(3):
             self.ros_node.publish_manual_cmd(0.0, 0.0)
         self._update_manual_panel()
 
+    def eventFilter(self, obj, event) -> bool:
+        if self._jog_button is not None and event.type() in (
+            QEvent.TouchBegin, QEvent.TouchEnd, QEvent.TouchCancel,
+            QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+        ):
+            # 뗌 또는 화면 어디든 새 터치 = 정지.
+            self._stop_jog()
+        return super().eventFilter(obj, event)
+
     def _on_jog_timer(self) -> None:
         button = self._jog_button
         if button is None or not button.isDown() or not self._jog_allowed():
+            self._stop_jog()
+            return
+        if time.monotonic() - self._jog_started > JOG_MAX_HOLD_SEC:
+            self._log(f'조그 {JOG_MAX_HOLD_SEC:.0f}초 연속 — 안전을 위해 정지 (다시 누르면 이동)')
             self._stop_jog()
             return
         _label, lin, ang = JOG_SPEEDS[self._jog_speed_index]
@@ -3249,6 +3767,23 @@ class AmrHmiWindow(QMainWindow):
             button.setEnabled(allowed)
         jogging = self._jog_button is not None
         self.manual_spawn_btn.setEnabled(not jogging)
+        gripper_block = self._gripper_block_reason()
+        self.gripper_open_btn.setEnabled(not gripper_block)
+        self.gripper_close_btn.setEnabled(not gripper_block)
+        last_cmd, last_at = self._gripper_last or ('', '')
+        self._set_button_property(
+            self.gripper_open_btn, 'active', 'true' if last_cmd == 'GRIPPER_OPEN' else 'false'
+        )
+        self._set_button_property(
+            self.gripper_close_btn, 'active', 'true' if last_cmd == 'GRIPPER_CLOSE' else 'false'
+        )
+        if gripper_block:
+            caption = f'그리퍼 — {gripper_block}'
+        elif last_cmd:
+            caption = f'그리퍼 — {"열림" if last_cmd == "GRIPPER_OPEN" else "닫힘"} 보냄 ({last_at})'
+        else:
+            caption = '그리퍼 — 로봇에 열림/닫힘 신호 전송'
+        self._set_label_text(self.gripper_caption, caption)
         if self.drive_mode != 'manual':
             state, style = '자동 운전 중\n수동 운전 시작을 누르세요', None
             center = '자동'
@@ -3353,6 +3888,43 @@ class AmrHmiWindow(QMainWindow):
         title_row.addWidget(self.seq_model_edit, stretch=1)
         seq_layout.addLayout(title_row)
 
+        # 설비 TCP 요청 매핑: 이 요청이 들어오면 호출벨을 누른 것과 같이 이 시퀀스를 수행
+        tcp_row = QHBoxLayout()
+        tcp_row.setSpacing(6)
+        tcp_label = QLabel('TCP 요청')
+        tcp_label.setObjectName('FieldLabel')
+        self.seq_tcp_combo = QComboBox()
+        self.seq_tcp_combo.addItem('없음', '')
+        for cmd, label in TCP_REQUEST_TYPES:
+            self.seq_tcp_combo.addItem(cmd, cmd)
+            self.seq_tcp_combo.setItemData(self.seq_tcp_combo.count() - 1, label, Qt.ToolTipRole)
+        self.seq_tcp_combo.setFixedHeight(38)
+        self.seq_tcp_combo.setMinimumWidth(80)
+        self.seq_tcp_combo.setToolTip(
+            '설비가 TCP(포트 9000)로 이 요청을 보내면 호출벨과 똑같이 이 시퀀스를 수행합니다.'
+        )
+        self._configure_scroll_combo(self.seq_tcp_combo)
+        self.seq_tcp_combo.currentIndexChanged.connect(lambda _i: self._seq_tcp_edited())
+        eqp_label = QLabel('설비')
+        eqp_label.setObjectName('FieldLabel')
+        self.seq_tcp_eqp_edit = QLineEdit()
+        self.seq_tcp_eqp_edit.setPlaceholderText('eqpId')
+        port_label = QLabel('투입구')
+        port_label.setObjectName('FieldLabel')
+        self.seq_tcp_port_edit = QLineEdit()
+        self.seq_tcp_port_edit.setPlaceholderText('portId')
+        for edit in (self.seq_tcp_eqp_edit, self.seq_tcp_port_edit):
+            edit.setFixedHeight(38)
+            edit.setMinimumWidth(60)
+            edit.textEdited.connect(lambda _t: self._seq_tcp_edited())
+        tcp_row.addWidget(tcp_label)
+        tcp_row.addWidget(self.seq_tcp_combo, stretch=3)
+        tcp_row.addWidget(eqp_label)
+        tcp_row.addWidget(self.seq_tcp_eqp_edit, stretch=2)
+        tcp_row.addWidget(port_label)
+        tcp_row.addWidget(self.seq_tcp_port_edit, stretch=2)
+        seq_layout.addLayout(tcp_row)
+
         seq_hint = QLabel('적은 순서만 갑니다. 복귀가 필요하면 마지막에 T1/T2를 넣으세요.')
         seq_hint.setObjectName('HintLabel')
         seq_hint.setWordWrap(True)
@@ -3414,6 +3986,22 @@ class AmrHmiWindow(QMainWindow):
             for key, value in (raw_models.items() if isinstance(raw_models, dict) else [])
             if str(value).strip()
         }
+        raw_tcp = self._extra_graph_keys.get('tcp_requests', {})
+        self._tcp_requests = {
+            str(key): {
+                'cmd': str(value.get('cmd', '')),
+                'eqpId': str(value.get('eqpId', '')),
+                'portId': str(value.get('portId', '')),
+            }
+            for key, value in (raw_tcp.items() if isinstance(raw_tcp, dict) else [])
+            if isinstance(value, dict) and value.get('cmd')
+        }
+
+    def _seq_tcp_text(self, station: str) -> str:
+        req = self._tcp_requests.get(station)
+        if not req:
+            return ''
+        return f"TCP {req['cmd']} {req['eqpId']}/{req['portId']}"
 
     def _populate_seq_bells(self) -> None:
         """호출벨(스테이션) 목록을 채운다. home 타입은 제외."""
@@ -3432,6 +4020,8 @@ class AmrHmiWindow(QMainWindow):
             model = self._sequence_models.get(name, '')
             if model:
                 suffix += f' · {model}'
+            if name in self._tcp_requests:
+                suffix += " · TCP"
             item = QListWidgetItem(f'{name}{suffix}')
             item.setData(Qt.UserRole, name)
             self.seq_bell_list.addItem(item)
@@ -3444,7 +4034,10 @@ class AmrHmiWindow(QMainWindow):
         orphan_keys.sort(key=natural_name_key)
         for key in orphan_keys:
             count = len(self._sequences.get(key, []))
-            item = QListWidgetItem(f'{key}  (없는 노드, {count}개)')
+            suffix = f"  (없는 노드, {count}개)"
+            if key in self._tcp_requests:
+                suffix += " · TCP"
+            item = QListWidgetItem(f'{key}{suffix}')
             item.setData(Qt.UserRole, key)
             self.seq_bell_list.addItem(item)
             if key == prev:
@@ -3483,8 +4076,24 @@ class AmrHmiWindow(QMainWindow):
         self._seq_edit_station = station
         self._seq_edit_steps = list(self._sequences.get(station, []))
         self.seq_model_edit.setText(self._sequence_models.get(station, ''))
+        self._load_seq_tcp_fields(station)
         self._seq_edit_dirty = False
         self._seq_edit_refresh_list()
+        self._update_seq_edit_ui()
+
+    def _load_seq_tcp_fields(self, station: Optional[str]) -> None:
+        req = self._tcp_requests.get(station or '', {})
+        self.seq_tcp_combo.blockSignals(True)
+        index = self.seq_tcp_combo.findData(req.get('cmd', ''))
+        self.seq_tcp_combo.setCurrentIndex(max(index, 0))
+        self.seq_tcp_combo.blockSignals(False)
+        self.seq_tcp_eqp_edit.setText(req.get('eqpId', TCP_REQUEST_DEFAULT_EQP))
+        self.seq_tcp_port_edit.setText(req.get('portId', TCP_REQUEST_DEFAULT_PORT))
+
+    def _seq_tcp_edited(self) -> None:
+        if self._seq_edit_station is None:
+            return
+        self._seq_edit_dirty = True
         self._update_seq_edit_ui()
 
     def _seq_model_edited(self, _text: str) -> None:
@@ -3551,6 +4160,33 @@ class AmrHmiWindow(QMainWindow):
                 '존재하지 않는 노드가 있습니다: ' + ', '.join(missing),
             )
             return
+        tcp_cmd = str(self.seq_tcp_combo.currentData() or '')
+        tcp_req = None
+        if tcp_cmd:
+            tcp_req = {
+                'cmd': tcp_cmd,
+                'eqpId': self.seq_tcp_eqp_edit.text().strip(),
+                'portId': self.seq_tcp_port_edit.text().strip(),
+            }
+            if not tcp_req['eqpId'] or not tcp_req['portId']:
+                QMessageBox.warning(self, '시퀀스 저장', 'TCP 요청의 설비(eqpId)와 투입구(portId)를 입력하세요.')
+                return
+            # 같은 요청은 한 시퀀스에만 연결된다(어느 시퀀스를 수행할지 모호해지므로).
+            owners = [
+                key for key, req in self._tcp_requests.items()
+                if key != station and req == tcp_req
+            ]
+            if owners:
+                reply = QMessageBox.question(
+                    self, 'TCP 요청 중복',
+                    f"{tcp_req['cmd']} {tcp_req['eqpId']}/{tcp_req['portId']} 는 이미 "
+                    f"'{owners[0]}' 시퀀스에 연결돼 있습니다.\n이 시퀀스로 옮길까요?",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if reply == QMessageBox.No:
+                    return
+                for key in owners:
+                    self._tcp_requests.pop(key, None)
         if self._seq_edit_steps:
             self._sequences[station] = list(self._seq_edit_steps)
         else:
@@ -3560,9 +4196,15 @@ class AmrHmiWindow(QMainWindow):
             self._sequence_models[station] = model
         else:
             self._sequence_models.pop(station, None)
-        # local_graph.json 의 "sequences"/"sequence_models" 키로 영속화(navi 는 무시하는 추가 키).
+        if tcp_req:
+            self._tcp_requests[station] = tcp_req
+        else:
+            self._tcp_requests.pop(station, None)
+        # local_graph.json 의 "sequences"/"sequence_models"/"tcp_requests" 키로
+        # 영속화(navi 는 무시하는 추가 키). equipment_tcp_server 는 요청마다 다시 읽는다.
         self._extra_graph_keys['sequences'] = self._sequences
         self._extra_graph_keys['sequence_models'] = self._sequence_models
+        self._extra_graph_keys['tcp_requests'] = self._tcp_requests
         try:
             self._write_graph()
         except Exception as e:
@@ -3575,6 +4217,7 @@ class AmrHmiWindow(QMainWindow):
             f'시퀀스 저장: {station} = '
             + (' → '.join(self._seq_edit_steps) if self._seq_edit_steps else '(삭제)')
             + (f' (모델 {model})' if model else '')
+            + (f' ({self._seq_tcp_text(station)})' if tcp_req else '')
         )
 
     def _seq_edit_refresh_list(self) -> None:
@@ -3601,6 +4244,12 @@ class AmrHmiWindow(QMainWindow):
         self.seq_model_edit.setEnabled(has_station)
         if not has_station:
             self.seq_model_edit.clear()
+        if not has_station:
+            self._load_seq_tcp_fields(None)
+        has_tcp = has_station and bool(self.seq_tcp_combo.currentData())
+        self.seq_tcp_combo.setEnabled(has_station)
+        self.seq_tcp_eqp_edit.setEnabled(has_tcp)
+        self.seq_tcp_port_edit.setEnabled(has_tcp)
         self.seq_up_btn.setEnabled(has_station)
         self.seq_down_btn.setEnabled(has_station)
         self.seq_remove_btn.setEnabled(has_station)
@@ -3913,16 +4562,19 @@ class AmrHmiWindow(QMainWindow):
         self.robot_work_check.setObjectName('NodeOptionButton')
         self.robot_work_check.setFixedHeight(28)
         self.robot_work_check.setToolTip(
-            '선택하면 이 노드 도착 시 로봇 작업(Pick/Place)을 요청하고 '
+            '선택하면 이 노드 도착 시 로봇 작업(Pick 1/Pick 2/Place/Supply)을 요청하고 '
             '완료 신호를 받아야 다음 미션으로 넘어갑니다.'
         )
         action_row.addWidget(self.robot_work_check, stretch=1)
 
         # 작업 종류는 local_graph.json 의 work_job 으로 저장되고, vision_robot_bridge 가
-        # pick -> DOCK_DONE_FOR_PICK, place -> DOCK_DONE_FOR_PLACE 로 보낸다.
+        # pick_1 -> DOCK_DONE_FOR_PICK_1, pick_2 -> DOCK_DONE_FOR_PICK_2,
+        # place -> DOCK_DONE_FOR_PLACE, supply -> SUPPLY 로 보낸다.
         self.work_job_combo = QComboBox()
-        self.work_job_combo.addItem('Pick (비전 보정 집기)', 'pick')
+        self.work_job_combo.addItem('Pick 1 (비전 보정 집기)', 'pick_1')
+        self.work_job_combo.addItem('Pick 2 (비전 보정 집기)', 'pick_2')
         self.work_job_combo.addItem('Place (내려놓기)', 'place')
+        self.work_job_combo.addItem('Supply (공급)', 'supply')
         self.work_job_combo.setFixedHeight(28)
         self.work_job_combo.setToolTip('로봇 작업 노드에서 수행할 작업 종류')
         self.work_job_combo.setEnabled(False)
@@ -4746,6 +5398,11 @@ class AmrHmiWindow(QMainWindow):
                 border: 2px solid #33486f;
                 color: #e2e8f0;
             }
+            QPushButton#SecondaryButton:disabled {
+                background: #0d1426;
+                border-color: #1e293b;
+                color: #475569;
+            }
             QPushButton#MissionButton {
                 background: #3b1d24;
                 border: 2px solid #7f1d1d;
@@ -4884,6 +5541,31 @@ class AmrHmiWindow(QMainWindow):
             QScrollBar::handle:vertical:hover { background: #3f5a8a; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+
+            /* 이름(#)으로 바탕을 지정한 버튼은 공통 QPushButton:pressed 보다 우선하므로
+               눌림 색을 따로 준다. :checked 규칙보다 뒤에 둬야 눌림이 이긴다. */
+            QPushButton#SecondaryButton[active="true"] {
+                background: #1e3a8a;
+                border: 2px solid #38bdf8;
+                color: #ffffff;
+            }
+            QPushButton#SecondaryButton:pressed,
+            QPushButton#NodeOptionButton:pressed,
+            QPushButton#ModeChoiceButton:pressed,
+            QPushButton#ObstacleToggle:pressed,
+            QPushButton#GhostButton:pressed {
+                background: #2563eb;
+                border: 2px solid #93c5fd;
+                color: #ffffff;
+            }
+            QPushButton#AlarmPrimaryButton:pressed {
+                background: #60a5fa;
+                border: 2px solid #dbeafe;
+            }
+            QPushButton#StatusResetButton:pressed {
+                background: #f87171;
+                border: 2px solid #fecaca;
+            }
         """
         self.setStyleSheet(light_stylesheet(css) if HMI_LIGHT_THEME else css)
 
@@ -5738,7 +6420,13 @@ class AmrHmiWindow(QMainWindow):
             self.wait_spin.setValue(float(self.selected_node.get('wait_sec', 0.0) or 0.0))
             self.robot_work_check.setChecked(bool(self.selected_node.get('robot_work', False)))
             job = str(self.selected_node.get('work_job', '') or '').lower()
-            job_index = self.work_job_combo.findData('place' if job.startswith('place') else 'pick')
+            job_key = next(
+                (key for key in ('place', 'supply') if job.startswith(key)), None
+            )
+            if job_key is None:
+                # 예전 노드의 "pick" 은 Pick 1 로 취급한다.
+                job_key = 'pick_2' if job[4:].lstrip('_- ').startswith('2') else 'pick_1'
+            job_index = self.work_job_combo.findData(job_key)
             self.work_job_combo.setCurrentIndex(max(job_index, 0))
             self.stop_turn_check.setChecked(bool(self.selected_node.get('stop_turn', False)))
             self.dest_only_check.setChecked(bool(self.selected_node.get('dest_only', False)))
@@ -6374,6 +7062,9 @@ class AmrHmiWindow(QMainWindow):
         if old_name in self._sequence_models:
             self._sequence_models[new_name] = self._sequence_models.pop(old_name)
             self._extra_graph_keys['sequence_models'] = self._sequence_models
+        if old_name in self._tcp_requests:
+            self._tcp_requests[new_name] = self._tcp_requests.pop(old_name)
+            self._extra_graph_keys['tcp_requests'] = self._tcp_requests
         if self._seq_edit_station == old_name:
             self._seq_edit_station = new_name
         self._seq_edit_steps = [
@@ -6603,6 +7294,8 @@ class AmrHmiWindow(QMainWindow):
         self._extra_graph_keys['sequences'] = self._sequences
         if self._sequence_models.pop(name, None) is not None:
             self._extra_graph_keys['sequence_models'] = self._sequence_models
+        if self._tcp_requests.pop(name, None) is not None:
+            self._extra_graph_keys['tcp_requests'] = self._tcp_requests
         if self._seq_edit_station == name:
             self._seq_edit_station = None
             self._seq_edit_steps = []
@@ -7045,6 +7738,7 @@ def main(args=None) -> int:
     spin_thread.start()
 
     app = QApplication(sys.argv)
+    app.setStyle(PressFeedbackStyle())
     window = AmrHmiWindow(ros_node, default_graph_path())
     _disable_widget_input_methods(window)
     fullscreen = os.environ.get('HERO_HMI_FULLSCREEN', 'true').lower() in (

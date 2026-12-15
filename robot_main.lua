@@ -5,8 +5,11 @@
 -- 주요 개선사항 (v7 AMR 시퀀스 완벽 대응):
 -- 1. [안전 필터링] 비-숫자 문자열(ERROR_TAG_NOT_FOUND 등) 수신 시 (0,0,0) 오동작 원천 차단
 -- 2. [시퀀스 분리] Pick 동작과 Place 동작 분리:
---    - "off_x,off_y,off_yaw" 수신 -> Pick 수행 -> 물건 잡고 Home 복귀 -> "PICKING_DONE\n" 송신
+--    - "PICK_1,off_x,off_y,off_yaw" 수신 -> Pick 1 수행 -> Home 복귀 -> "PICKING_DONE\n" 송신
+--    - "PICK_2,off_x,off_y,off_yaw" 수신 -> Pick 2 수행 -> Home 복귀 -> "PICKING_DONE\n" 송신
+--      (비전 측정이 끝난 뒤 이 한 줄만 오므로 Pick 은 보정값을 넣고 한 번만 실행된다)
 --    - "DOCK_DONE_FOR_PLACE" 수신 -> Place 수행 -> 내려놓고 Home 복귀 -> "PLACE_DONE\n" 송신
+-- Pick 2 는 티칭 포인트 Pre_Pick_2, Pick_Docking_2, Pick_2 가 등록되어 있어야 한다.
 -- =============================================================================
 
 PC_IP = "192.168.1.5"
@@ -54,22 +57,26 @@ end
 
 -- =============================================================================
 -- [메시지 해석 및 안전 파싱 함수]
--- 1) 쉼표 2개와 정상 숫자 3개 -> "OFFSET", x, y, yaw
+-- 1) "PICK_1,x,y,yaw" / "PICK_2,x,y,yaw" (정상 숫자 3개) -> "PICK_1" / "PICK_2", x, y, yaw
 -- 2) "DOCK_DONE_FOR_PLACE"   -> "PLACE", 0, 0, 0
--- 3) 그 외 알 수 없는 문자열 -> "IGNORE", 0, 0, 0 (모션 금지)
+-- 3) "GRIPPER_OPEN" / "GRIPPER_CLOSE" -> "GRIPPER_OPEN" / "GRIPPER_CLOSE" (HMI 수동 열림/닫힘)
+-- 4) 그 외 알 수 없는 문자열 -> "IGNORE", 0, 0, 0 (모션 금지)
 -- =============================================================================
 function parseMessage(str)
+    if str == "GRIPPER_OPEN" or str == "GRIPPER_CLOSE" then
+        return str, 0, 0, 0
+    end
     if str == "DOCK_DONE_FOR_PLACE" or string.find(str, "PLACE") then
         return "PLACE", 0, 0, 0
     end
 
-    local x, y, yaw = str:match("([^,]+),([^,]+),([^,]+)")
-    if x and y and yaw then
+    local slot, x, y, yaw = str:match("^(PICK_[12]),([^,]+),([^,]+),([^,]+)$")
+    if slot then
         local nx = tonumber(x)
         local ny = tonumber(y)
         local nyaw = tonumber(yaw)
         if nx and ny and nyaw then
-            return "OFFSET", nx, ny, nyaw
+            return slot, nx, ny, nyaw
         end
     end
 
@@ -158,6 +165,44 @@ function executePickOnly(off_x, off_y, off_yaw)
 end
 
 -- =============================================================================
+-- [3-1-2. Pick 2 시퀀스]
+-- executePickOnly 와 같은 동작을 Pick 2 티칭 포인트(Pre_Pick_2, Pick_Docking_2, Pick_2)로 수행
+-- =============================================================================
+function executePick2Only(off_x, off_y, off_yaw)
+    sendBusy()
+    ActGripper(2, 1)
+
+    PTP(For_Work, 100, -1, 0)
+
+    PTP(Pre_Pick_2, 30, -1, 0)
+    WaitMs(300)
+
+    PTP(Pre_Pick_2, 30, -1, 3, 0, off_x, 0, 0, 0, 0)
+    WaitMs(500)
+    PTP(Pre_Pick_2, 30, -1, 3, -off_y, off_x, 0, 0, 0, 0)
+    WaitMs(500)
+    PTP(Pre_Pick_2, 30, -1, 3, -off_y, off_x, 0, 0, 0, -off_yaw)
+    WaitMs(500)
+
+    PTP(Pick_Docking_2, 30, -1, 3, -off_y, off_x, 0, 0, 0, -off_yaw)
+    WaitMs(300)
+
+    Lin(Pick_2, 20, -1, 0, 3, -off_y, off_x, 0, 0, 0, -off_yaw, 0, 100, 200)
+
+    MoveGripper(2, 100, 20, 20, 10000, 0, 0, 0, 0, 0)
+    WaitMs(1000)
+
+    Lin(Pick_Docking_2, 30, -1, 0, 3, -off_y, off_x, 0, 0, 0, -off_yaw, 0, 100, 200)
+
+    PTP(Pre_Pick_2, 30, -1, 3, -off_y, off_x, 0, 0, 0, -off_yaw)
+
+    PTP(For_Work, 100, -1, 0)
+    PTP(Home, 100, -1, 0)
+
+    sendPickingDone()
+end
+
+-- =============================================================================
 -- [3-2. 2단계: Place 시퀀스]
 -- AMR이 Place 장소 도착 후 "DOCK_DONE_FOR_PLACE" 수신 시 진입
 -- Place 이동 -> 내려놓기 -> Home 복귀 -> "PLACE_DONE" 전송
@@ -207,13 +252,26 @@ function main()
             -- 메시지 안전 해석
             local cmd_type, off_x, off_y, off_yaw = parseMessage(str)
 
-            if cmd_type == "OFFSET" then
-                -- [1] 오프셋 수신 시: Picking만 수행하고 물건 든 채로 Home 대기
+            if cmd_type == "PICK_1" then
+                -- [1] "PICK_1,x,y,yaw": 보정값으로 Pick 1 수행하고 물건 든 채로 Home 대기
                 executePickOnly(off_x, off_y, off_yaw)
+
+            elseif cmd_type == "PICK_2" then
+                executePick2Only(off_x, off_y, off_yaw)
 
             elseif cmd_type == "PLACE" then
                 -- [2] Place 도킹 완료 신호 수신 시: Place 위치에 내려놓고 Home 복귀
                 executePlaceOnly()
+
+            elseif cmd_type == "GRIPPER_OPEN" then
+                -- HMI 수동: 그리퍼 열림 (팔은 움직이지 않음)
+                MoveGripper(2, 0, 20, 20, 10000, 0, 0, 0, 0, 0)
+                showProc("gripper_open")
+
+            elseif cmd_type == "GRIPPER_CLOSE" then
+                -- HMI 수동: 그리퍼 닫힘 (팔은 움직이지 않음)
+                MoveGripper(2, 100, 20, 20, 10000, 0, 0, 0, 0, 0)
+                showProc("gripper_close")
 
             else
                 -- [3] 이상한 문자열(ERROR_TAG_NOT_FOUND, MEASURE_DONE 등)은 모션 없이 안전 무시!

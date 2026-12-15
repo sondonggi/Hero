@@ -29,12 +29,15 @@ protocol:
 # 비전 연동 모드 (vision_robot_bridge.py, AMR_VISION_ROBOT_SEQUENCE.md)
 # 비전 서버(apriltag_detect_v7_amr.py)가 Hero 에서 포트 50000 허브로 돌고,
 # AMR(vision_robot_bridge)과 로봇(v7 Lua)이 각각 클라이언트로 붙는다.
-# 이 모드에서 work_job 은 "pick" 또는 "place" 로 시작해야 한다.
-#   pick*  -> DOCK_DONE_FOR_PICK  / PICKING_DONE 대기
-#   place* -> DOCK_DONE_FOR_PLACE / PLACE_DONE  대기
+# 이 모드에서 work_job 은 "pick", "place", "supply" 로 시작해야 한다.
+#   pick_1 -> DOCK_DONE_FOR_PICK_1 / PICKING_DONE 대기 (예전 "pick" 도 Pick 1)
+#   pick_2 -> DOCK_DONE_FOR_PICK_2 / PICKING_DONE 대기
+#   place* -> DOCK_DONE_FOR_PLACE  / PLACE_DONE  대기
+#   supply*-> SUPPLY               / SUPPLY_DONE 대기
 vision:
   host: "127.0.0.1"
   port: 50000
   reconnect_sec: 2.0
   pick_timeout_sec: 240.0   # navi.py robot_work_timeout_sec(300) 보다 짧게
   place_timeout_sec: 240.0
+  supply_timeout_sec: 240.0

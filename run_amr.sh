@@ -45,6 +45,7 @@ cleanup_stale_amr_processes() {
     "velocity_smoother"
     "navi.py"
     "vision_robot_bridge.py"
+    "equipment_tcp_server.py"
     "apriltag_detect_v7_amr.py"
     "arm_io_node.py"
     "bell_call"

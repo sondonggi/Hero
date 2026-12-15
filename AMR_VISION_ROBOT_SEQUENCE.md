@@ -34,13 +34,13 @@ sequenceDiagram
 
     Note over AMR,Robot: [2단계: 도킹 및 Picking 시퀀스 (정밀 비전 보정)]
     AMR->>AMR: 거치대 앞 도킹 정차 완료
-    AMR->>Vision: "DOCK_DONE_FOR_PICK\n"
-    Note over Vision: [인터록] 신호를 로봇에 중계하지 않고 단독 소비<br/>3초 내 AprilTag 탐색 & 1초간 30프레임 정밀 측정
+    AMR->>Vision: "DOCK_DONE_FOR_PICK_1\n" 또는 "DOCK_DONE_FOR_PICK_2\n"
+    Note over Vision: [인터록] 도킹 신호는 로봇에 중계하지 않음<br/>3초 내 AprilTag 탐색 & 1초간 30프레임 정밀 측정
     Vision->>Vision: 레버암(98mm) & 16종 게인 보간 오프셋 산출
-    Vision->>Robot: "off_x,off_y,off_yaw\n" (예: "3.25,-1.10,0.85\n")
+    Vision->>Robot: "PICK_n,off_x,off_y,off_yaw\n" 한 줄 (예: "PICK_1,3.25,-1.10,0.85\n")
     Robot->>Vision: "busy\n"
     Note over Robot: [Base 직교 좌표계 보정 모션]<br/>Pre_Pick -> Pick_Docking -> Lin(Pick) 파지 -> Home 복귀
-    Robot->>Vision: "PICKING_DONE\n"
+    Robot->>Vision: "PICKING_DONE\n" (Pick 1/2 공통)
     Vision->>AMR: "PICKING_DONE\n" (중계 브로드캐스트)
     AMR->>AMR: 물건 파지 확인 -> Place 장소로 주행 출발
 
@@ -76,14 +76,14 @@ sequenceDiagram
 
 | 순서 | 송신자 $\to$ 수신자 | 전송 메시지 | 상세 동작 설명 |
 | :---: | :---: | :---: | :--- |
-| **2-1** | **AMR $\to$ 비전 PC** | `DOCK_DONE_FOR_PICK\n` | AMR이 거치대 도킹 정차를 완료하고 비전 측정을 요청. |
-| **2-2** | **비전 PC 내부** | *(로봇 중계 차단)* | **[안전 인터록]** 로봇이 보정값 없이 조기 출발하지 못하도록 이 신호는 로봇에 전달하지 않고 비전 PC가 단독 소비함. |
+| **2-1** | **AMR $\to$ 비전 PC** | `DOCK_DONE_FOR_PICK_1\n` / `DOCK_DONE_FOR_PICK_2\n` | AMR이 거치대 도킹 정차를 완료하고 비전 측정을 요청. 노드의 work_job(`pick_1`/`pick_2`)에 따라 번호가 붙음. |
+| **2-2** | **비전 PC 내부** | *(로봇 중계 차단)* | **[안전 인터록]** 도킹 신호는 로봇에 전달하지 않음. 태그를 못 찾으면 로봇에는 PICK_n 도 오프셋도 가지 않음. |
 | **2-3** | **비전 PC 내부** | *(1초 정밀 측정)* | 3초 이내에 AprilTag 탐색 $\to$ 인식 즉시 **1초간(30프레임) 누적 샘플링**. 이상치를 제거한 Robust Mean 좌표 확정. |
 | **2-4** | **비전 PC 내부** | *(3D 오프셋 계산)* | • $dYaw = Yaw_1 - Yaw_0$ 계산<br/>• 거치대 레버 암($TAG\_TO\_PICK\_DX=6.0, DZ=-98.0$) 2D 회전 반영<br/>• 16종 각도별 최적 게인 룩업 테이블 적용 $\to$ `true_off_X`, `true_off_Y` 확정 |
-| **2-5** | **비전 PC $\to$ 로봇** | `off_x,off_y,off_yaw\n`<br>(예: `3.25,-1.10,0.85\n`) | 확정된 3차원 보정값을 소켓으로 브로드캐스트 전송. |
+| **2-5** | **비전 PC $\to$ 로봇** | `PICK_n,off_x,off_y,off_yaw\n`<br>(예: `PICK_1,3.25,-1.10,0.85\n`) | 개소(PICK_1/PICK_2)와 3차원 보정값을 한 줄로 전송. 로봇은 이 한 줄로 해당 개소 Pick 을 한 번 실행. |
 | **2-6** | **로봇 $\to$ 비전 PC** | `busy\n` | 로봇이 오프셋 수신 확인 및 모션 작업 돌입 알림. |
 | **2-7** | **로봇 내부** | *(정밀 Picking 모션)* | **Base 직교 좌표계 (`offset_flag = 3`) 적용:**<br>1) `PTP(Pre_Pick)`: Base Y축(`+off_x`), Base X축(`-off_y`), Base Rz축(`-off_yaw`) 정렬<br>2) `PTP(Pick_Docking)` 진입<br>3) `Lin(Pick)`: 직선으로 물건 정중앙 진입 후 그리퍼 닫기 (`MoveGripper(2, 100, ...)`), 1초 대기<br>4) `Lin(Pick_Docking)`: 직선으로 안전 탈출<br>5) `For_Work` 경유하여 **물건을 든 채로 `Home` 복귀** |
-| **2-8** | **로봇 $\to$ 비전 PC** | `PICKING_DONE\n` | 물건을 안전하게 잡고 Home에 도달했음을 통보. |
+| **2-8** | **로봇 $\to$ 비전 PC** | `PICKING_DONE\n` (Pick 1/2 공통) | 물건을 안전하게 잡고 Home에 도달했음을 통보. |
 | **2-9** | **비전 PC $\to$ AMR** | `PICKING_DONE\n` | 로봇의 완료 신호를 AMR로 즉시 중계. AMR은 이를 받고 다음 목적지(Place)로 주행 출발! |
 
 ---
@@ -124,8 +124,8 @@ Place 스테이션은 기구 정위치에 내려놓기만 하면 되므로 비�
 | 패킷 문자열 | 발신자 | 수신자 | 용도 |
 | :--- | :---: | :---: | :--- |
 | **`ready\n`** | 로봇 | 비전 PC | 로봇 부팅 완료 및 작업 준비 완료 보고 |
-| **`DOCK_DONE_FOR_PICK\n`** | AMR | 비전 PC | AMR 파지 위치 정차 완료 $\to$ 1초 비전 측정 트리거 |
-| **`x.xx,y.yy,yaw.yy\n`** | 비전 PC | 로봇 | 확정된 Base 직교 좌표계 3D 오프셋 전송 |
+| **`DOCK_DONE_FOR_PICK_1\n`** / **`DOCK_DONE_FOR_PICK_2\n`** | AMR | 비전 PC | AMR 파지 위치 정차 완료 $\to$ 1초 비전 측정 트리거 |
+| **`PICK_n,x.xx,y.yy,yaw.yy\n`** | 비전 PC | 로봇 | 개소 + 확정된 Base 직교 좌표계 3D 오프셋 (이 한 줄로 Pick 1회 실행) |
 | **`busy\n`** | 로봇 | 비전 PC | 로봇이 모션 동작 중임을 알림 |
 | **`PICKING_DONE\n`** | 로봇 $\to$ 비전 | 비전 $\to$ AMR | 파지 완료 및 로봇 Home 복귀 완료 $\to$ AMR 주행 허가 |
 | **`DOCK_DONE_FOR_PLACE\n`** | AMR $\to$ 비전 | 비전 $\to$ 로봇 | AMR 적재 위치 정차 완료 $\to$ 로봇 Place 모션 실행 |

@@ -48,6 +48,7 @@ install(PROGRAMS
   scripts/arm_startup.py
   scripts/arm_io_node.py
   scripts/vision_robot_bridge.py
+  scripts/equipment_tcp_server.py
   scripts/pcd_to_2dmap.py
   scripts/glim_to_pcd.py
   scripts/glim_dump_to_pcd.py

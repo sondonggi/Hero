@@ -1,0 +1,38 @@
+# Hero AMR <-> 설비 TCP 통신 설정 (equipment_tcp_server.py)
+# 프로토콜: AMR_SOCKET_PROTOCOL_SPECIFICATION.pdf (v1.0, UTF-8 Flat JSON + "\n")
+#
+# AMR : 192.168.0.10 (Wi-Fi) - TCP 서버, 포트 9000 에서 접속 대기
+# 설비: 192.168.0.20 (PC)    - TCP 클라이언트, AMR 에 접속
+#
+# 값을 바꾼 뒤에는 빌드 없이 run_amr.sh 만 다시 실행하면 된다.
+
+amr:
+  bind_ip: "0.0.0.0"    # 모든 인터페이스에서 대기. AMR IP(192.168.0.10)는 Wi-Fi 설정에서 지정
+  port: 9000
+  amr_id: ""      # SUPPLY_ACK / SUPPLY_DONE 의 amrId
+
+equipment:
+  ip: "192.168.0.10"
+
+# 설비 IP 가 아닌 곳에서 온 접속은 끊는다.
+accept_any_source: false
+
+# SUPPLY_REQ 의 (eqpId, portId) -> 실행할 시퀀스(스테이션) 매핑은 HMI 시퀀스 탭의
+# "TCP 요청" 에서 설정한다(local_graph.json "tcp_requests", 저장 즉시 반영).
+# 아래 stations 는 HMI 매핑에 없는 eqpId/portId 에만 쓰는 예비값이다. 예:
+#   - eqp_id: "EQP_01"
+#     port_id: "PORT_01"
+#     station: "Demo_Pick_1"
+# 어디에도 없는 eqpId/portId 는 SUPPLY_ACK NG E002.
+stations: []
+
+# 허용 자재 코드. 비워 두면 모든 matCode 를 받는다. 목록에 없으면 SUPPLY_ACK NG E003.
+materials: []
+
+protocol:
+  ack_timeout_sec: 2.0        # SUPPLY_DONE 후 SUPPLY_DONE_ACK 대기
+  max_retries: 3              # SUPPLY_DONE 재전송 횟수 (실패 시 보관 후 재접속 때 재전송)
+  heartbeat_timeout_sec: 6.0  # 이 시간 동안 설비 수신이 없으면 연결 정리 (0 = 사용 안 함)
+
+# 처리 이력/미확인 완료 보관 파일 (재시작해도 중복 출동/완료 누락 방지)
+state_file: "~/.hero/equipment_supply_state.json"

@@ -5,7 +5,9 @@ call_manager_node
 
 호출벨 이벤트(/bell_event)를 FIFO 큐로 관리하며, 한 번에 한 곳씩 navi.py 에
 목적지(/goal_node)를 디스패치한다. 시퀀스 중간 스텝은 도착 후 HMI "완료"
-버튼(/call_complete)을 받아야 다음 스텝으로 간다. 시퀀스 마지막 스텝은 도착과
+버튼(/call_complete)을 받아야 다음 스텝으로 간다. 로봇 작업 노드(local_graph.json
+robot_work=true)는 완료 버튼 대신 navi.py 의 로봇 작업 완료 신호로 다음 스텝에
+간다. 시퀀스 마지막 스텝은 로봇 작업 노드가 아니면 도착과
 동시에 완료로 처리하고, 자동 출발 모드면 대기 큐의 다음 미션을 시작한다. 직접
 선택 모드면 그 자리에서 HMI 미션 탭의 출발 선택(/call_dispatch)을 기다린다. 큐가
 비면 그 자리에서 대기한다.
@@ -19,6 +21,8 @@ call_manager_node
   /call_dispatch     (std_msgs/String)  대기 미션 출발 (스테이션 이름, 빈 문자열=맨 앞)
   /call_auto_dispatch (std_msgs/Bool)   True=미션 끝나면 다음 미션 자동 출발,
                                         False=대기 미션은 HMI 에서 골라 출발
+  robot_arm/work_required (std_msgs/Bool, latched)  navi.py: 도착 노드에 로봇 작업 있음
+  robot_arm/work_done     (std_msgs/Bool, latched)  navi.py: 로봇 작업 완료
 
 발행:
   /goal_node         (std_msgs/String)  navi.py 로 목적지 이름
@@ -33,6 +37,7 @@ import os
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 
 try:
@@ -95,14 +100,17 @@ class CallManagerNode(Node):
         # 호출벨(스테이션)별 시퀀스: {"1": ["1-1","1-2","1"], ...}
         # HMI 시퀀스 탭이 local_graph.json 의 "sequences" 키로 저장한다. 호출벨을
         # 누르면 그 스테이션의 시퀀스대로 경유점을 하나씩 방문한다. 중간 스텝은
-        # 도착 후 HMI "작업완료"(call_complete)를 받아야 다음으로 간다. 마지막
+        # 도착 후 HMI "작업완료"(call_complete)를 받아야 다음으로 간다. 로봇 작업
+        # 노드는 로봇 작업 완료 신호(robot_arm/work_done)로 다음으로 간다. 마지막
         # 스텝은 도착 즉시 완료하고 큐의 다음 미션을 시작한다. 없으면 그 자리에
         # 대기한다.
         # 시퀀스가 없는 스테이션은 기존처럼 단일 목적지로 처리한다.
         self.sequences = {}             # 스테이션 -> 경유점 이름 목록
+        self.robot_work_nodes = set()   # robot_work=true 노드 이름
         self._mission = None            # 현재 미션(누른 호출벨=스테이션 이름)
         self._seq_steps = []            # 현재 미션의 스텝(노드 이름) 목록
         self._seq_index = -1            # 현재 스텝 인덱스
+        self._robot_work_required = False
         self._load_sequences()
 
         self.goal_pub = self.create_publisher(String, "goal_node", 10)
@@ -116,6 +124,17 @@ class CallManagerNode(Node):
         self.create_subscription(String, "goal_node", self._on_goal_node, 10)
         self.create_subscription(String, "call_dispatch", self._on_call_dispatch, 10)
         self.create_subscription(Bool, "call_auto_dispatch", self._on_auto_dispatch, 10)
+        latched = QoSProfile(
+            depth=1,
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(
+            Bool, "robot_arm/work_required", self._on_robot_work_required, latched
+        )
+        self.create_subscription(
+            Bool, "robot_arm/work_done", self._on_robot_work_done, latched
+        )
 
         self.create_timer(0.5, self._housekeeping)
 
@@ -156,6 +175,17 @@ class CallManagerNode(Node):
             self._complete_current("HMI 완료")
         else:
             self.get_logger().info(f"call_complete 무시 (state={self.state}, current={self.current})")
+
+    def _on_robot_work_required(self, msg: Bool):
+        self._robot_work_required = bool(msg.data)
+
+    def _on_robot_work_done(self, msg: Bool):
+        # navi.py 는 required 를 먼저, done 을 나중에 발행한다. 같은 토픽은 순서가
+        # 보장되므로 서빙(도착 처리 후) 중에 받은 done=True 는 이번 도착의 작업 완료다.
+        if not msg.data or not self._robot_work_required:
+            return
+        if self.state == ST_SERVING and self._is_robot_work_step():
+            self._complete_current("로봇 작업 완료")
 
     def _on_call_cancel(self, msg: String):
         station = (msg.data or "").strip()
@@ -233,7 +263,14 @@ class CallManagerNode(Node):
         if nav == "arrived":
             self._external_move = False
             if self.state == ST_NAVIGATING:
-                if self._is_sequence_last_step():
+                if self._is_robot_work_step():
+                    self.state = ST_SERVING
+                    self._serve_started = self._now()
+                    self.get_logger().info(
+                        f"도착: '{self.current}' — 로봇 작업 완료 신호 대기중"
+                    )
+                    self._publish_queue()
+                elif self._is_sequence_last_step():
                     self.get_logger().info(
                         f"도착: '{self.current}' — 시퀀스 마지막, 작업완료 없이 다음으로"
                     )
@@ -332,6 +369,16 @@ class CallManagerNode(Node):
                 if isinstance(value, list) and value:
                     result[str(key)] = [str(v) for v in value]
         self.sequences = result
+        nodes = data.get("nodes", []) if isinstance(data, dict) else []
+        self.robot_work_nodes = {
+            str(n.get("name", ""))
+            for n in nodes
+            if isinstance(n, dict) and n.get("robot_work")
+        }
+
+    def _is_robot_work_step(self) -> bool:
+        """현재 미션 스텝이 로봇 작업 노드인지 (HMI 수동 이동은 해당 없음)."""
+        return self._mission is not None and self.current in self.robot_work_nodes
 
     def _resolve_steps(self, station: str):
         """스테이션의 스텝 목록. 시퀀스가 있으면 그것을, 없으면 단일 목적지."""

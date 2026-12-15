@@ -3,9 +3,10 @@
 Local single-robot navigation bridge (taught-path AGV style).
 
 Graph routes are converted into a densely interpolated ``nav_msgs/Path`` that
-follows the taught edges exactly, then sent straight to the Nav2
+follows the taught edges, with an inward fillet on corners that are not
+stop-turns, then sent straight to the Nav2
 ``controller_server`` (FollowPath / Regulated Pure Pursuit). No global planner
-or behavior tree is involved, so the robot never leaves the taught edges and
+or behavior tree is involved, so the robot stays on the taught route and
 the Jetson is spared the planning/BT load.
 
 The final pose uses the taught node yaw so the robot finishes aligned the way
@@ -84,6 +85,14 @@ WAYPOINT_ON_ROUTE_M = 0.25
 # 이렇게 하면 발행되는 경로(HMI 주황색 선)는 항상 그려진 엣지 위에만 존재한다.
 MAX_OFF_EDGE_M = 0.6
 PATH_RESOLUTION_M = 0.10
+# 꺾인 노드(stop_turn 아님)의 곡선. 원 중심을 꺾임 안쪽 이등분선에 두고
+# 두 티칭 직선에 접하는 짧은 호만 넣는다. 중심을 노드에 두거나 긴 호
+# (2π-|Δ|)를 따르면 원이 직선 바깥으로 부풀었다가 다음 직선으로 돌아온다.
+# 접점 거리가 인접 엣지에 안 들어가면 반지름을 줄인다. 거의 직선이거나
+# 유턴에 가까우면 호를 넣지 않는다.
+CORNER_FILLET_RADIUS_M = 1.5
+CORNER_FILLET_MIN_ANGLE = 0.14   # rad(~8deg)
+CORNER_FILLET_MAX_ANGLE = 2.97   # rad(~170deg)
 FOLLOW_RETRY_DELAY_SEC = 2.0
 # 이동 취소 직후 이 시간 안에 도착한 목적지는 취소 전에 보낸 명령으로 보고 버린다.
 CANCEL_GOAL_GUARD_SEC = 0.5
@@ -130,7 +139,8 @@ SEGMENT_ALIGN_MIN_ANGLE = 0.15  # rad(~8.6deg)
 # RPP 는 선속도 가속 제한이 없어 출발/코너 재출발에서 목표 속도로 확 튀어 휘청인다.
 # navi 가 speed_limit(상한)을 낮은 값에서 목표까지 서서히 올려, 출발 구간에서만
 # 사실상의 가속도 제한을 만든다. 상승이 끝나면 원래(노드별) 상한으로 돌아간다.
-DEPART_RAMP_SEC = 1.6         # 출발 상한을 목표까지 끌어올리는 시간
+DEPART_RAMP_SEC = 2.5         # 출발 상한을 목표까지 끌어올리는 시간
+                              # 0.15→0.6 m/s 면 약 0.18 m/s^2 (게이트 가속 한계와 맞춤)
 # 출발 상한 시작값. 모터 불감대(저속 크롤/밀림)를 피하려면 실제로 바퀴가 도는
 # 최소 주행 속도 이상에서 시작해야 한다(RPP min_approach_linear_velocity 와 맞춤).
 DEPART_START_VEL = 0.15       # m/s, 출발 상한 시작값
@@ -1138,6 +1148,85 @@ class LocalNavBridge(Node):
             ))
         path.poses.append(self._make_pose_stamped(x1, y1, yaw))
 
+    @staticmethod
+    def _inward_corner_fillet(
+        a: Tuple[float, float],
+        b: Tuple[float, float],
+        c: Tuple[float, float],
+        radius: float,
+    ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], float, float]]:
+        """코너 b 를 안쪽 접원 호로 바꾼다.
+
+        반환 (p1, p2, center, delta, radius). p1/p2 는 들어오는·나가는 직선
+        위의 접점, center 는 꺾임 안쪽 중심, delta 는 부호 있는 회전각
+        (양수=좌회전). 짧은 호만 성립하면 값을 주고, 아니면 None.
+        """
+        d1x, d1y = b[0] - a[0], b[1] - a[1]
+        d2x, d2y = c[0] - b[0], c[1] - b[1]
+        len1 = math.hypot(d1x, d1y)
+        len2 = math.hypot(d2x, d2y)
+        if len1 < 1e-3 or len2 < 1e-3 or radius <= 0.0:
+            return None
+        d1x, d1y = d1x / len1, d1y / len1
+        d2x, d2y = d2x / len2, d2y / len2
+        delta = math.atan2(d1x * d2y - d1y * d2x, d1x * d2x + d1y * d2y)
+        if not (CORNER_FILLET_MIN_ANGLE < abs(delta) < CORNER_FILLET_MAX_ANGLE):
+            return None
+        half = abs(delta) * 0.5
+        tan_half = math.tan(half)
+        if tan_half < 1e-3:
+            return None
+        # 양쪽 엣지 끝 45% 안에 접점이 들어오게 반지름을 줄인다.
+        # 이웃 코너 호와 접점이 겹치지 않는다.
+        max_t = 0.45 * min(len1, len2)
+        tangent = radius * tan_half
+        used_radius = radius
+        if tangent > max_t:
+            used_radius = max_t / tan_half
+            tangent = max_t
+        if used_radius < 0.05:
+            return None
+        sign = 1.0 if delta > 0.0 else -1.0
+        n1x, n1y = sign * -d1y, sign * d1x
+        n2x, n2y = sign * -d2y, sign * d2x
+        p1 = (b[0] - d1x * tangent, b[1] - d1y * tangent)
+        p2 = (b[0] + d2x * tangent, b[1] + d2y * tangent)
+        center = (p1[0] + n1x * used_radius, p1[1] + n1y * used_radius)
+        center_check = (p2[0] + n2x * used_radius, p2[1] + n2y * used_radius)
+        if math.hypot(center[0] - center_check[0], center[1] - center_check[1]) > 1e-3:
+            return None
+        a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
+        a2 = math.atan2(p2[1] - center[1], p2[0] - center[0])
+        sweep = math.atan2(math.sin(a2 - a1), math.cos(a2 - a1))
+        # 부호가 회전각과 반대면 긴 호(바깥쪽)다. 그 경우는 넣지 않는다.
+        if sweep * delta <= 0.0:
+            return None
+        return p1, p2, center, delta, used_radius
+
+    def _append_inward_arc(
+        self,
+        path: Path,
+        center: Tuple[float, float],
+        p1: Tuple[float, float],
+        p2: Tuple[float, float],
+        delta: float,
+        radius: float,
+    ) -> None:
+        """접점 p1 에서 p2 까지 안쪽 짧은 호를 넣는다. p2 는 다음 직선이 시작한다."""
+        a1 = math.atan2(p1[1] - center[1], p1[0] - center[0])
+        a2 = math.atan2(p2[1] - center[1], p2[0] - center[0])
+        sweep = math.atan2(math.sin(a2 - a1), math.cos(a2 - a1))
+        if sweep * delta <= 0.0:
+            return
+        arc_len = abs(sweep) * radius
+        steps = max(int(math.ceil(arc_len / PATH_RESOLUTION_M)), 1)
+        heading_offset = math.pi / 2.0 if delta > 0.0 else -math.pi / 2.0
+        for step in range(1, steps):
+            ang = a1 + sweep * (step / steps)
+            x = center[0] + radius * math.cos(ang)
+            y = center[1] + radius * math.sin(ang)
+            path.poses.append(self._make_pose_stamped(x, y, ang + heading_offset))
+
     def _build_segment_path(
         self,
         nodes: List[GraphNode],
@@ -1146,8 +1235,8 @@ class LocalNavBridge(Node):
         """stop_turn 사이 세그먼트의 연속 티칭 엣지를 하나의 Path 로 이어 붙인다.
 
         중간 노드(stop_turn 아님)에서는 멈추지 않도록 FollowPath 를 한 번만 보낸다.
-        경로의 모든 점은 티칭 엣지 직선 위에만 둔다. 로봇이 폴리라인에서
-        MAX_OFF_EDGE_M 이상 벗어나면 (None, "off_edge").
+        꺾임은 직선 바깥으로 부푸는 원 대신, 두 엣지에 접하는 안쪽 호로 잇는다.
+        로봇이 티칭 엣지에서 MAX_OFF_EDGE_M 이상 벗어나면 (None, "off_edge").
 
         이미 통과한 앞쪽 엣지는 건너뛰고, 현재 위치의 첫 남은 엣지 투영점에서
         시작한다. 반환 status: "ok" | "tf" | "off_edge" | "done"(남은 주행 없음).
@@ -1211,10 +1300,28 @@ class LocalNavBridge(Node):
         _, _, qx, qy = self._project_point_on_segment(
             px, py, a0.x, a0.y, b0.x, b0.y
         )
-        self._append_edge_poses(path, qx, qy, b0.x, b0.y)
+        points: List[Tuple[float, float]] = [(qx, qy)]
+        for node in remaining[1:]:
+            points.append((node.x, node.y))
 
-        for a, b in zip(remaining[1:-1], remaining[2:]):
-            self._append_edge_poses(path, a.x, a.y, b.x, b.y)
+        cursor = points[0]
+        for index in range(1, len(points) - 1):
+            fillet = self._inward_corner_fillet(
+                cursor, points[index], points[index + 1], CORNER_FILLET_RADIUS_M
+            )
+            if fillet is None:
+                self._append_edge_poses(
+                    path, cursor[0], cursor[1], points[index][0], points[index][1]
+                )
+                cursor = points[index]
+                continue
+            p1, p2, center, delta, radius = fillet
+            self._append_edge_poses(path, cursor[0], cursor[1], p1[0], p1[1])
+            self._append_inward_arc(path, center, p1, p2, delta, radius)
+            cursor = p2
+        self._append_edge_poses(
+            path, cursor[0], cursor[1], points[-1][0], points[-1][1]
+        )
 
         if path.poses:
             path.poses[-1] = self._make_pose_stamped(
@@ -1849,9 +1956,9 @@ class LocalNavBridge(Node):
         """세그먼트(stop_turn 사이 노드열)를 하나의 FollowPath 로 주행한다.
 
         티칭 엣지를 이은 Path 를 한 번 보내므로 중간 노드에서 멈추지 않는다.
-        도착 감지는 세그먼트 끝 노드에만 적용한다. 꺾임이 있는 구간은 RPP
-        lookahead 가 코너를 약간 자를 수 있다 — 정확한 코너 추종이 필요하면
-        해당 노드에 stop_turn 을 켠다.
+        도착 감지는 세그먼트 끝 노드에만 적용한다. 꺾임은 안쪽 접원 호로
+        이어져 직선 밖으로 부풀지 않는다. 코너를 정확히 밟으려면 해당 노드에
+        stop_turn 을 켠다.
 
         direct_mode=True 이면(HERO_USE_GRAPH_PATH=false) 현재 위치→끝점 직선.
         반환: (True=도달, False=타임아웃, None=취소/실패, deadline).

@@ -7,11 +7,12 @@ vision_robot_bridge — AMR(Hero)와 비전 서버(apriltag_detect_v7_amr.py) �
 
 - navi.py 가 robot_work 노드에 도착하면 `trigger_robot_work` 서비스를 호출한다.
   이 노드는 work_job 에 따라 도킹 완료 신호를 보내고 완료 신호를 기다린다.
-    pick*  : "DOCK_DONE_FOR_PICK"  -> "PICKING_DONE"
-    place* : "DOCK_DONE_FOR_PLACE" -> "PLACE_DONE"
+    pick_1 : "DOCK_DONE_FOR_PICK_1" -> "PICKING_DONE"  (예전 "pick" 도 Pick 1)
+    pick_2 : "DOCK_DONE_FOR_PICK_2" -> "PICKING_DONE"
+    place* : "DOCK_DONE_FOR_PLACE"  -> "PLACE_DONE"
+    supply*: "SUPPLY"               -> "SUPPLY_DONE"
   "ERROR_TAG_NOT_FOUND" / "ERROR_NO_REFERENCE" 를 받으면 즉시 실패로 돌려준다.
-  비전 서버가 모든 클라이언트에 뿌리는 오프셋 패킷("x,y,yaw")은 로그만 남긴다.
-
+  비전 서버가 모든 클라이언트에 뿌리는 오프셋 패킷("PICK_n,x,y,yaw")은 로그만 남긴다.
 서비스:
   trigger_robot_work (std_srvs/Trigger)
     -> success=True, message="done" | success=False, message=상세
@@ -19,11 +20,13 @@ vision_robot_bridge — AMR(Hero)와 비전 서버(apriltag_detect_v7_amr.py) �
 구독:
   robot_arm/work_job (std_msgs/String, latched)  다음에 수행할 작업 식별자.
     navi.py 가 경로 출발 시점에 발행한다. local_graph.json 노드의 work_job 이
-    "pick" 또는 "place" 로 시작해야 한다 (예: "pick", "place_station3").
+    "pick", "place", "supply" 중 하나로 시작해야 한다 (예: "pick_1", "pick_2", "place_station3").
+  robot_arm/gripper  (std_msgs/String)  HMI 수동 그리퍼 명령 "GRIPPER_OPEN"|"GRIPPER_CLOSE".
+    그대로 한 줄로 보내고 완료는 기다리지 않는다. 작업 중에는 버린다.
 
 발행:
   robot_arm/connected (std_msgs/Bool, latched)  비전 서버 연결 여부
-  robot_arm/state     (std_msgs/String)          idle|picking|placing|done|error
+  robot_arm/state     (std_msgs/String)          idle|picking|placing|supplying|done|error
 """
 
 from __future__ import annotations
@@ -51,10 +54,14 @@ except ImportError:
 DEFAULT_VISION_HOST = "127.0.0.1"
 DEFAULT_VISION_PORT = 50000
 
-MSG_DOCK_PICK = "DOCK_DONE_FOR_PICK"
+MSG_DOCK_PICK_1 = "DOCK_DONE_FOR_PICK_1"
+MSG_DOCK_PICK_2 = "DOCK_DONE_FOR_PICK_2"
 MSG_DOCK_PLACE = "DOCK_DONE_FOR_PLACE"
 MSG_PICK_DONE = "PICKING_DONE"
 MSG_PLACE_DONE = "PLACE_DONE"
+MSG_SUPPLY = "SUPPLY"
+MSG_SUPPLY_DONE = "SUPPLY_DONE"
+GRIPPER_COMMANDS = ("GRIPPER_OPEN", "GRIPPER_CLOSE")
 ERROR_PREFIX = "ERROR_"
 
 
@@ -83,6 +90,8 @@ def _load_vision_config() -> dict:
 
 def _is_offset_packet(line: str) -> bool:
     parts = line.split(",")
+    if len(parts) == 4 and parts[0].upper().startswith("PICK_"):
+        parts = parts[1:]
     if len(parts) != 3:
         return False
     try:
@@ -204,11 +213,13 @@ class VisionRobotBridge(Node):
         self.declare_parameter("reconnect_sec", float(cfg.get("reconnect_sec", 2.0)))
         self.declare_parameter("pick_timeout_sec", float(cfg.get("pick_timeout_sec", 240.0)))
         self.declare_parameter("place_timeout_sec", float(cfg.get("place_timeout_sec", 240.0)))
+        self.declare_parameter("supply_timeout_sec", float(cfg.get("supply_timeout_sec", 240.0)))
 
         self.host = str(self.get_parameter("host").value)
         self.port = int(self.get_parameter("port").value)
         self._pick_timeout = float(self.get_parameter("pick_timeout_sec").value)
         self._place_timeout = float(self.get_parameter("place_timeout_sec").value)
+        self._supply_timeout = float(self.get_parameter("supply_timeout_sec").value)
 
         self._client = VisionClient(
             self.host,
@@ -227,6 +238,10 @@ class VisionRobotBridge(Node):
         cb_group = ReentrantCallbackGroup()
         self.create_subscription(
             String, "robot_arm/work_job", self._on_work_job, _latched_qos(),
+            callback_group=cb_group,
+        )
+        self.create_subscription(
+            String, "robot_arm/gripper", self._on_gripper, 10,
             callback_group=cb_group,
         )
         self._srv = self.create_service(
@@ -257,12 +272,34 @@ class VisionRobotBridge(Node):
             self.get_logger().info(f"work job: '{self._job}' -> '{job}'")
         self._job = job
 
+    def _on_gripper(self, msg: String) -> None:
+        command = str(msg.data).strip().upper()
+        if command not in GRIPPER_COMMANDS:
+            self.get_logger().warn(f"gripper: 알 수 없는 명령 '{msg.data}' 무시")
+            return
+        if not self._work_lock.acquire(blocking=False):
+            self.get_logger().warn(f"gripper: 로봇 작업 중이라 {command} 무시")
+            return
+        try:
+            if self._client.send_line(command):
+                self.get_logger().info(f"gripper 전송: {command}")
+            else:
+                self.get_logger().error(
+                    f"gripper: 비전 서버 미연결로 {command} 전송 실패 ({self.host}:{self.port})"
+                )
+        finally:
+            self._work_lock.release()
+
     def _resolve_action(self, job: str) -> Optional[Tuple[str, str, str, float]]:
         key = job.lower()
         if key.startswith("pick"):
-            return "picking", MSG_DOCK_PICK, MSG_PICK_DONE, self._pick_timeout
+            # "pick_2"/"pick2" 는 Pick 2, 그 외("pick", "pick_1")는 Pick 1.
+            dock_msg = MSG_DOCK_PICK_2 if key[4:].lstrip("_- ").startswith("2") else MSG_DOCK_PICK_1
+            return "picking", dock_msg, MSG_PICK_DONE, self._pick_timeout
         if key.startswith("place"):
             return "placing", MSG_DOCK_PLACE, MSG_PLACE_DONE, self._place_timeout
+        if key.startswith("supply"):
+            return "supplying", MSG_SUPPLY, MSG_SUPPLY_DONE, self._supply_timeout
         return None
 
     def _on_trigger(self, request, response):
@@ -271,7 +308,7 @@ class VisionRobotBridge(Node):
         if action is None:
             response.success = False
             response.message = (
-                f"unknown work job '{job}' (local_graph.json work_job 은 pick*/place* 여야 함)"
+                f"unknown work job '{job}' (local_graph.json work_job 은 pick*/place*/supply* 여야 함)"
             )
             self.get_logger().error(f"trigger_robot_work: {response.message}")
             self._publish_state("error")

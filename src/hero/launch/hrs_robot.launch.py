@@ -100,8 +100,8 @@ def generate_launch_description():
         DeclareLaunchArgument("map_z_min", default_value="-0.2"),
         DeclareLaunchArgument("map_z_max", default_value="3.5"), ###1.2 10/22, 10/23
         DeclareLaunchArgument("front_stop_enabled", default_value="true"),
-        DeclareLaunchArgument("front_stop_distance", default_value="0.05"),
-        DeclareLaunchArgument("front_clear_distance", default_value="0.07"),
+        DeclareLaunchArgument("front_stop_distance", default_value="0.7"),
+        DeclareLaunchArgument("front_clear_distance", default_value="0.8"),
         DeclareLaunchArgument("front_stop_angle_deg", default_value="30.0"),
         DeclareLaunchArgument("front_min_valid_range", default_value="0.05"),
         DeclareLaunchArgument("front_lidar_offset_x", default_value="0.269"),
@@ -133,6 +133,7 @@ def generate_launch_description():
         # automatically instead of requiring a manual respawn at a known station.
         DeclareLaunchArgument("robot_arm_enabled", default_value="true"),
         DeclareLaunchArgument("arm_io_enabled", default_value="true"),
+        DeclareLaunchArgument("equipment_tcp_enabled", default_value="true"),
         DeclareLaunchArgument("save_last_pose", default_value="true"),
         DeclareLaunchArgument("last_pose_file", default_value=last_pose_file),
         DeclareLaunchArgument("last_pose_save_period", default_value="1.0"),
@@ -468,6 +469,8 @@ def generate_launch_description():
             executable="apriltag_detect_v7_amr.py",
             name="apriltag_vision_hub",
             output="both",
+            # lower priority so tag detection bursts never starve the HMI / nav stack
+            prefix="nice -n 10",
             additional_env={"PYTHONUNBUFFERED": "1"},
             # camera unplug / stream failure: retry instead of staying down
             respawn=True,
@@ -484,6 +487,18 @@ def generate_launch_description():
             name="vision_robot_bridge",
             output="both",
             condition=IfCondition(LaunchConfiguration("robot_arm_enabled")),
+        ),
+
+        # ===== Equipment TCP link (AMR server :9000 <- equipment PC 192.168.0.20) =====
+        # equipment/tx -> TCP line, TCP line -> equipment/rx. config/equipment_tcp.yaml
+        Node(
+            package="hero",
+            executable="equipment_tcp_server.py",
+            name="equipment_tcp_server",
+            output="both",
+            respawn=True,
+            respawn_delay=5.0,
+            condition=IfCondition(LaunchConfiguration("equipment_tcp_enabled")),
         ),
 
         # ===== Navigation Application =====

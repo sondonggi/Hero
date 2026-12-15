@@ -43,11 +43,10 @@ FILTER_ENABLED = True        # 실시간 필터 ON/OFF 기본값
 GRID_ENABLED = True          # 화면 중심 정밀 격자/십자선 ON/OFF 기본값
 LATCH_SAMPLE_COUNT = 30      # 도킹 정지 정밀 샘플링 프레임 수 (30프레임 = 약 1.0초)
 TAG_TIMEOUT_SEC = 3.0        # 도킹 트리거 수신 후 태그 미감지 시 타임아웃 제한 시간 (초)
-SAMPLING_TIMEOUT_SEC = 5.0   # 샘플링 시작 후 LATCH_SAMPLE_COUNT 를 못 채우면(태그 소실) 에러 처리 (초)
-
-# =============================================================================
+SAMPLING_TIMEOUT_SEC = 5.0   # 샘플링 시작 후 LATCH_SAMPLE_COUNT 를 못 채우면(태그 소실) 에러 처리 (초)# =============================================================================
 # [1-2-1. 거치대 기하학적 레버 암(Lever Arm) 실측 파라미터]
 # =============================================================================
+# 스테이션별 값은 reference_config.json 의 lever_arm 을 쓴다. 아래는 예전 단일 기준점 파일용 기본값.
 TAG_TO_PICK_DX = 6.0         # 태그 중심에서 Pick 물건 중심까지 X 상대 거리 (mm, 물건이 왼쪽:+6.0mm)
 TAG_TO_PICK_DZ = -98.0       # 태그 중심에서 Pick 물건 중심까지 Z 상대 거리 (mm, 물건이 앞쪽:-98.0mm)
 
@@ -80,15 +79,13 @@ YAW_GAIN_LOOKUP_TABLE = [
     (+15.0, 0.38),  # 극단적 양수각 포화값 (+12.0도 실측 유지)
 ]
 
-MANUAL_GAIN_OFFSET = 0.00   # 수동 미세 튜닝 오프셋
-
-
-def get_optimal_yaw_gain(dYaw_deg):
-    """AMR이 정차한 dYaw 각도에 따라 실측 정답표를 선형 보간(np.interp)하여 최적 게인 산출"""
+def get_optimal_yaw_gain(dYaw_deg, gain_offset=0.0):
+    """AMR이 정차한 dYaw 각도에 따라 실측 정답표를 선형 보간(np.interp)하여 최적 게인 산출.
+    gain_offset 은 스테이션별 미세 튜닝값(reference_config.json 의 gain_offset)."""
     table_yaw = [item[0] for item in YAW_GAIN_LOOKUP_TABLE]
     table_gain = [item[1] for item in YAW_GAIN_LOOKUP_TABLE]
     interpolated = float(np.interp(dYaw_deg, table_yaw, table_gain))
-    return max(0.0, round(interpolated + MANUAL_GAIN_OFFSET, 3))
+    return max(0.0, round(interpolated + float(gain_offset), 3))
 
 
 # =============================================================================
@@ -106,77 +103,84 @@ def _get_reference_config_path():
     return os.path.join(script_dir, REFERENCE_CONFIG_FILENAME)
 
 
-def save_reference_to_file(reference_pose, ref_tag_id):
-    """현재 기준점(reference_pose)을 JSON 파일로 영구 저장 (직전 기준점 백업 보존)"""
-    config_path = _get_reference_config_path()
-    new_entry = {
-        "tag_id": ref_tag_id,
-        "X": reference_pose['X'],
-        "Y": reference_pose['Y'],
-        "Z": reference_pose['Z'],
-        "roll": reference_pose['roll'],
-        "pitch": reference_pose['pitch'],
-        "yaw": reference_pose['yaw'],
-        "saved_at": time.strftime('%Y-%m-%d %H:%M:%S')
+def _pose_from_entry(entry):
+    return {
+        'X': float(entry['X']),
+        'Y': float(entry['Y']),
+        'Z': float(entry['Z']),
+        'roll': float(entry['roll']),
+        'pitch': float(entry['pitch']),
+        'yaw': float(entry['yaw']),
     }
 
-    previous_entry = None
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                old_data = json.load(f)
-            if isinstance(old_data, dict):
-                if "current" in old_data:
-                    previous_entry = old_data["current"]
-                elif "X" in old_data:
-                    previous_entry = old_data
-        except Exception:
-            previous_entry = None
 
-    save_data = {"current": new_entry}
-    if previous_entry is not None:
-        save_data["previous"] = previous_entry
+def load_station_config():
+    """reference_config.json 에서 스테이션별 기준점을 읽어 {robot_cmd: station} 으로 돌려준다.
 
-    try:
-        with open(config_path, 'w', encoding='utf-8') as f:
-            json.dump(save_data, f, indent=2, ensure_ascii=False)
-        print(f"\n[기준점 영구 저장 완료] '{config_path}' 에 저장되었습니다.")
-        return True
-    except Exception as e:
-        print(f"\n[기준점 저장 실패] 파일 쓰기 오류: {e}")
-        return False
-
-
-def load_reference_from_file():
-    """부팅 시 JSON 파일에서 기준점을 자동 로드"""
+    - schema 2.0 (카메라 담당 AprilTag Studio 출력): tags.<id> 마다 기준점(current),
+      lever_arm(dx_pick, dz_pick), gain_offset, robot_cmd(PICK_1/PICK_2) 를 가진다.
+    - 예전 단일 기준점 파일(current 만 있음)은 PICK_1 하나로 읽는다.
+    """
     config_path = _get_reference_config_path()
     if not os.path.exists(config_path):
-        return None, None
+        print(f"\n[로드 실패] 기준점 파일이 없습니다: {config_path}")
+        return {}
     try:
         with open(config_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-
-        target_data = data.get('current', data) if isinstance(data, dict) else {}
-        reference_pose = {
-            'X': target_data['X'],
-            'Y': target_data['Y'],
-            'Z': target_data['Z'],
-            'roll': target_data['roll'],
-            'pitch': target_data['pitch'],
-            'yaw': target_data['yaw']
-        }
-        ref_tag_id = target_data.get('tag_id', None)
-        saved_at = target_data.get('saved_at', '알 수 없음')
-
-        print(f"\n[기준점 파일 자동 로드 성공]")
-        print(f" - 파일: {config_path}")
-        print(f" - 저장 시각: {saved_at} | Tag ID: {ref_tag_id}")
-        print(f" - 기준 위치: X={reference_pose['X']:.1f}, Y={reference_pose['Y']:.1f}, Z={reference_pose['Z']:.1f} mm")
-        print(f" - 기준 각도: Yaw={reference_pose['yaw']:.2f}°")
-        return reference_pose, ref_tag_id
     except Exception as e:
         print(f"\n[로드 실패] 기준점 파일 읽기 오류: {e}")
-        return None, None
+        return {}
+
+    stations = {}
+    tags_map = data.get('tags') if isinstance(data, dict) else None
+    if isinstance(tags_map, dict):
+        for key, bucket in tags_map.items():
+            if not isinstance(bucket, dict):
+                continue
+            cur = bucket.get('current')
+            if not isinstance(cur, dict) or 'X' not in cur:
+                continue
+            try:
+                tag_id = int(cur.get('tag_id', key))
+                lever = bucket.get('lever_arm', {}) or {}
+                robot_cmd = str(bucket.get('robot_cmd', f"PICK_{tag_id + 1}")).upper()
+                stations[robot_cmd] = {
+                    'robot_cmd': robot_cmd,
+                    'tag_id': tag_id,
+                    'name': bucket.get('station_name', f"Station_{tag_id}"),
+                    'pose': _pose_from_entry(cur),
+                    'dx_pick': float(lever.get('dx_pick', 0.0)),
+                    'dz_pick': float(lever.get('dz_pick', 0.0)),
+                    'gain_offset': float(bucket.get('gain_offset', 0.0)),
+                    'saved_at': cur.get('saved_at', '알 수 없음'),
+                }
+            except (KeyError, TypeError, ValueError) as e:
+                print(f"\n[로드 경고] tags.{key} 형식 오류로 건너뜀: {e}")
+    elif isinstance(data, dict):
+        cur = data.get('current', data)
+        try:
+            stations['PICK_1'] = {
+                'robot_cmd': 'PICK_1',
+                'tag_id': cur.get('tag_id'),
+                'name': 'Station_1',
+                'pose': _pose_from_entry(cur),
+                'dx_pick': TAG_TO_PICK_DX,
+                'dz_pick': TAG_TO_PICK_DZ,
+                'gain_offset': 0.0,
+                'saved_at': cur.get('saved_at', '알 수 없음'),
+            }
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"\n[로드 실패] 기준점 파일 형식 오류: {e}")
+
+    print(f"\n[기준점 파일 로드] {config_path} -> {len(stations)}개 스테이션")
+    for cmd in sorted(stations):
+        st = stations[cmd]
+        p = st['pose']
+        print(f" - {cmd}: {st['name']} | Tag ID {st['tag_id']} | 저장 {st['saved_at']} | "
+              f"X={p['X']:.1f}, Z={p['Z']:.1f} mm, Yaw={p['yaw']:.2f}° | "
+              f"레버암 dx={st['dx_pick']:+.1f}, dz={st['dz_pick']:+.1f} | 게인보정 {st['gain_offset']:+.2f}")
+    return stations
 
 # =============================================================================
 # [2. 오일러 각 변환 및 각도 정규화]
@@ -337,9 +341,11 @@ class SocketCommunicationManager:
                     with self.lock:
                         # 1. [최우선] AMR 도킹 정밀 측정 트리거 신호 감지
                         if "DOCK_DONE_FOR_PICK" in upper_msg or upper_msg in ["RUN"]:
-                            self.pending_command = "DOCK_DONE_FOR_PICK"
+                            # 로봇에는 아무것도 보내지 않는다. 측정이 끝나면 "PICK_n,x,y,yaw" 한 줄만 보낸다.
+                            pick_slot = "PICK_2" if upper_msg.endswith("PICK_2") else "PICK_1"
+                            self.pending_command = pick_slot
                             self.last_status_msg = f"Triggered: {msg}"
-                            print(f"[트리거 등록 완료] '{msg}' -> 1초 정밀 측정 프로세스 가동!")
+                            print(f"[트리거 등록 완료] '{msg}' -> {pick_slot}, 1초 정밀 측정 프로세스 가동!")
 
                         # 2. [최우선] AMR Place 도킹 완료 신호 -> 로봇에게 즉시 중계 전달!
                         elif "DOCK_DONE_FOR_PLACE" in upper_msg:
@@ -347,13 +353,28 @@ class SocketCommunicationManager:
                             self._broadcast_except(client_sock, "DOCK_DONE_FOR_PLACE\n")
 
                         # 3. 로봇의 완료 보고 신호 -> AMR(유틸리티)에게 즉시 중계 전달!
-                        elif "PICKING_DONE" in upper_msg:
-                            self.last_status_msg = "Robot: PICKING_DONE"
+                        # 로봇 프로그램 버전에 따라 PICK_1_DONE / PICK_2_DONE 으로 올 수 있다.
+                        elif any(d in upper_msg for d in ("PICKING_DONE", "PICK_1_DONE", "PICK_2_DONE")):
+                            self.last_status_msg = f"Robot: {upper_msg}"
                             self._broadcast_except(client_sock, "PICKING_DONE\n")
 
                         elif "PLACE_DONE" in upper_msg:
                             self.last_status_msg = "Robot: PLACE_DONE"
                             self._broadcast_except(client_sock, "PLACE_DONE\n")
+
+                        # SUPPLY: 비전 측정 없이 AMR -> 로봇 중계, 완료는 로봇 -> AMR 중계
+                        elif upper_msg == "SUPPLY_DONE":
+                            self.last_status_msg = "Robot: SUPPLY_DONE"
+                            self._broadcast_except(client_sock, "SUPPLY_DONE\n")
+
+                        elif upper_msg == "SUPPLY":
+                            self.last_status_msg = "AMR: SUPPLY"
+                            self._broadcast_except(client_sock, "SUPPLY\n")
+
+                        # HMI 수동 그리퍼: AMR -> 로봇 중계
+                        elif upper_msg in ("GRIPPER_OPEN", "GRIPPER_CLOSE"):
+                            self.last_status_msg = f"AMR: {upper_msg}"
+                            self._broadcast_except(client_sock, upper_msg + "\n")
 
                         # 4. 단순 로봇 상태 신호 (정확한 일치 검사로 트리거 오가로채기 방지)
                         elif upper_msg in ["READY", "BUSY", "DONE"]:
@@ -414,11 +435,12 @@ class SocketCommunicationManager:
                     self.clients.remove(dc)
         print(f"[소켓 송신] 전체 클라이언트로 메시지 브로드캐스트: '{text_message.strip()}'")
 
-    def broadcast_offset(self, off_x, off_y, off_yaw):
+    def broadcast_offset(self, off_x, off_y, off_yaw, pick_slot="PICK_1"):
+        # 로봇에는 개소와 오프셋을 한 줄("PICK_n,x,y,yaw")로만 보낸다. 줄을 나누면 로봇이 두 번 동작한다.
         payload = f"{off_x:.2f},{off_y:.2f},{off_yaw:.2f}\n"
         with self.lock:
             self.latest_payload = payload
-        self.broadcast_message(payload)
+        self.broadcast_message(f"{pick_slot},{payload}")
 
     def close(self):
         self.is_running = False
@@ -468,7 +490,6 @@ class TouchButton:
 # 전역 터치 이벤트 플래그
 g_touch_action = None
 
-
 def on_mouse_event(event, x, y, flags, param):
     global g_touch_action
     buttons = param.get('buttons', [])
@@ -510,9 +531,10 @@ def main():
     sock_mgr = SocketCommunicationManager()
     sock_mgr.start()
 
-    # 기준점(reference_config.json) 부팅 시 자동 로드
-    reference_pose, ref_tag_id = load_reference_from_file()
-    system_ready = (reference_pose is not None)
+    # 스테이션별 기준점(reference_config.json) 부팅 시 자동 로드
+    stations = load_station_config()
+    system_ready = bool(stations)
+    station_tag_ids = {st['tag_id'] for st in stations.values() if st['tag_id'] is not None}
 
     # RealSense 스트림 초기화
     # 태그 포즈는 컬러 영상 + 내부 파라미터로만 계산하므로 depth 스트림은 쓰지 않는다.
@@ -552,7 +574,7 @@ def main():
         families=TAG_FAMILY,
         nthreads=4,
         quad_decimate=1.0,
-        quad_sigma=0.0,
+        quad_sigma=0.8,              # 카메라 담당 기준점 티칭 설정과 동일하게 유지
         refine_edges=1,
         decode_sharpening=0.25,
         debug=0
@@ -577,6 +599,8 @@ def main():
     sampling_start_time = 0.0
     sample_buffer = {'X': [], 'Y': [], 'Z': [], 'yaw': []}
     latched_offset = None
+    active_pick_slot = "PICK_1"
+    active_station = None
     last_error_msg = ""
     error_display_until = 0.0
 
@@ -604,15 +628,22 @@ def main():
 
             color_img = np.asanyarray(color_frame.get_data())
             display_img = color_img.copy()
-            gray_img = cv2.cvtColor(color_img, cv2.COLOR_BGR2GRAY)
 
-            # AprilTag 감지
-            camera_params = [intrinsics.fx, intrinsics.fy, intrinsics.ppx, intrinsics.ppy]
-            detections = detector.detect(gray_img, estimate_tag_pose=True, camera_params=camera_params, tag_size=tag_size_m)
+            # 풀해상도 검출은 CPU 4코어를 점유해 HMI/주행 노드를 굶기므로, headless 에서는
+            # 도킹 트리거 후 탐색/샘플링 구간에만 검출한다.
+            if gui or is_waiting_for_tag or is_sampling:
+                gray_img = cv2.cvtColor(color_img, cv2.COLOR_BGR2GRAY)
+                camera_params = [intrinsics.fx, intrinsics.fy, intrinsics.ppx, intrinsics.ppy]
+                detections = detector.detect(gray_img, estimate_tag_pose=True, camera_params=camera_params, tag_size=tag_size_m)
+            else:
+                detections = []
 
-            # 기준점과 같은 태그만 사용 (화면에 다른 태그가 보여도 오측정 방지)
-            if ref_tag_id is not None:
-                detections = [d for d in detections if d.tag_id == ref_tag_id]
+            # 측정 중에는 AMR 이 요청한 스테이션의 태그만, 대기 중(GUI)에는 등록된 태그만 사용
+            # (다른 스테이션 태그가 보여도 엉뚱한 기준점으로 오측정하지 않도록)
+            if active_station is not None and active_station['tag_id'] is not None:
+                detections = [d for d in detections if d.tag_id == active_station['tag_id']]
+            elif station_tag_ids:
+                detections = [d for d in detections if d.tag_id in station_tag_ids]
 
             current_detected_pose = None
             if len(detections) > 0:
@@ -649,16 +680,23 @@ def main():
             # [3-1. AMR 소켓 트리거 수신 및 3초 타임아웃 인터록]
             # =================================================================
             cmd = sock_mgr.pop_trigger_command()
-            if cmd == "DOCK_DONE_FOR_PICK" or g_touch_action == "MEASURE":
+            if cmd in ("PICK_1", "PICK_2") or g_touch_action == "MEASURE":
                 g_touch_action = None
-                if reference_pose is not None:
+                active_pick_slot = cmd or "PICK_1"
+                active_station = stations.get(active_pick_slot)
+                if active_station is not None:
                     is_waiting_for_tag = True
                     is_sampling = False
                     trigger_start_time = time.time()
-                    print(f"\n[트리거 수신] AMR 도킹 정차 신호 감지! 3초 이내 AprilTag 탐색 시작...")
+                    print(f"\n[트리거 수신] {active_pick_slot} ({active_station['name']}, "
+                          f"Tag ID {active_station['tag_id']}) 3초 이내 AprilTag 탐색 시작...")
                 else:
-                    last_error_msg = "ERROR: NO REFERENCE POSE (TEACH FIRST!)"
+                    is_waiting_for_tag = False
+                    is_sampling = False
+                    last_error_msg = f"ERROR: NO REFERENCE FOR {active_pick_slot}"
                     error_display_until = time.time() + 4.0
+                    print(f" -> [★ 기준점 없음] {active_pick_slot} 스테이션이 reference_config.json 에 없습니다 "
+                          f"(등록: {sorted(stations)}). 'ERROR_NO_REFERENCE' 전송")
                     sock_mgr.broadcast_message("ERROR_NO_REFERENCE\n")
 
             # 3초 탐색 중 로직
@@ -692,7 +730,7 @@ def main():
             # =================================================================
             # [3-2. 1초 정밀 샘플링 및 Base 좌표계 오프셋 계산 & 로봇 전송]
             # =================================================================
-            if is_sampling and current_detected_pose is not None and reference_pose is not None:
+            if is_sampling and current_detected_pose is not None and active_station is not None:
                 sample_buffer['X'].append(current_detected_pose['X'])
                 sample_buffer['Y'].append(current_detected_pose['Y'])
                 sample_buffer['Z'].append(current_detected_pose['Z'])
@@ -716,13 +754,17 @@ def main():
                     m_Z = compute_robust_mean(sample_buffer['Z'])
                     m_yaw = compute_robust_mean(sample_buffer['yaw'])
 
-                    X0 = reference_pose['X']
-                    Z0 = reference_pose['Z']
-                    dYaw_final = normalize_angle(m_yaw - reference_pose['yaw'])
+                    ref = active_station['pose']
+                    X0 = ref['X']
+                    Z0 = ref['Z']
+                    dYaw_final = normalize_angle(m_yaw - ref['yaw'])
 
-                    # Base 좌표계 최적 보간 게인 산출 및 오프셋 계산
-                    active_gain = get_optimal_yaw_gain(dYaw_final)
-                    rot_dX_final, rot_dZ_final = calculate_true_offset(X0, Z0, m_X, m_Z, dYaw_final, gain=active_gain)
+                    # 스테이션별 레버암/게인 보정으로 Base 좌표계 오프셋 계산
+                    active_gain = get_optimal_yaw_gain(dYaw_final, active_station['gain_offset'])
+                    rot_dX_final, rot_dZ_final = calculate_true_offset(
+                        X0, Z0, m_X, m_Z, dYaw_final,
+                        dx_pick=active_station['dx_pick'], dz_pick=active_station['dz_pick'],
+                        gain=active_gain)
 
                     latched_offset = {
                         'Rot_dX': rot_dX_final,
@@ -733,7 +775,8 @@ def main():
                     }
 
                     print("\n" + "=" * 65)
-                    print(f" [★ 오프셋 산출 완료 및 로봇/AMR 소켓 전송 (Base 좌표계 v7)]")
+                    print(f" [★ 오프셋 산출 완료 및 로봇/AMR 소켓 전송 (Base 좌표계 v7)] "
+                          f"{active_pick_slot} / {active_station['name']}")
                     print(f"  - 정차 각도: {dYaw_final:+6.2f}° | 적용 게인: {active_gain:.2f}")
                     print(f"  - 카메라 X (좌우) -> 로봇 Base Y : {rot_dX_final:+7.2f} mm")
                     print(f"  - 카메라 Z (전후) -> 로봇 Base X : {rot_dZ_final:+7.2f} mm")
@@ -741,7 +784,8 @@ def main():
                     print("=" * 65)
 
                     # 로봇으로 오프셋 브로드캐스트 전송!
-                    sock_mgr.broadcast_offset(latched_offset['Rot_dX'], latched_offset['Rot_dZ'], latched_offset['dYaw'])
+                    sock_mgr.broadcast_offset(latched_offset['Rot_dX'], latched_offset['Rot_dZ'],
+                                              latched_offset['dYaw'], active_pick_slot)
                     # 주의: 로봇 루아 스크립트가 "MEASURE_DONE"을 수신하면 0,0,0 오프셋으로 파싱하여 2차 오동작을 일으키므로
                     # 로봇 스크립트에서 비-숫자 필터링이 되기 전까지는 중복 전송 방지를 위해 비활성화합니다.
                     # sock_mgr.broadcast_message("MEASURE_DONE\n")
@@ -779,8 +823,9 @@ def main():
             cv2.putText(display_img, sock_info, (22, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 180), 1, cv2.LINE_AA)
 
             # 실시간/기준점 정보
-            if reference_pose is not None:
-                ref_txt = f"Ref Pose: X={reference_pose['X']:.1f}, Z={reference_pose['Z']:.1f}, Y={reference_pose['yaw']:.2f}°"
+            if stations:
+                ref_txt = "Stations: " + ", ".join(
+                    f"{cmd}(ID {st['tag_id']})" for cmd, st in sorted(stations.items()))
                 cv2.putText(display_img, ref_txt, (22, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
 
             if latched_offset is not None:
