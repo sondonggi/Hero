@@ -451,6 +451,13 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     rm -rf build install log
   fi
 
+  # Livox ships package_ROS2.xml only; package.xml is gitignored and created
+  # by their build.sh. colcon reads package.xml directly.
+  if [[ ! -f src/livox_ros_driver2/package.xml ]]; then
+    log "Creating livox_ros_driver2/package.xml from package_ROS2.xml ..."
+    cp -f src/livox_ros_driver2/package_ROS2.xml src/livox_ros_driver2/package.xml
+  fi
+
   log "Building workspace (colcon) ..."
   # glim* needs CUDA and a non-symlink build: built by setup_mapping.sh.
   colcon build --symlink-install --packages-skip glim glim_ext glim_ros \

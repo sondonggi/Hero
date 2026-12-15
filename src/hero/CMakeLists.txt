@@ -38,7 +38,7 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME}
 )
 
-install(DIRECTORY launch config urdf meshes rviz map maps
+install(DIRECTORY launch config urdf meshes rviz maps
   DESTINATION share/${PROJECT_NAME}
 )
 
